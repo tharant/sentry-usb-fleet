@@ -23,6 +23,7 @@ pub mod push_retry;
 // Clippy cleanup of setup.rs waits for PR #263, which edits it.
 #[allow(clippy::needless_borrows_for_generic_args, clippy::manual_div_ceil, clippy::unnecessary_map_or)]
 pub mod setup;
+pub mod setup_rclone_s3;
 /// Moved into `sentryusb-drives` so the drive-data archive sync can take
 /// the same ownership lock as archiveloop and the backup API. Re-exported
 /// here so existing call sites keep working.

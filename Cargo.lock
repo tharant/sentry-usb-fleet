@@ -2582,6 +2582,7 @@ dependencies = [
  "reqwest",
  "ring",
  "rusqlite",
+ "sentryusb-archive-media",
  "sentryusb-ble-health",
  "sentryusb-cloud-uploader",
  "sentryusb-config",
@@ -2602,6 +2603,7 @@ dependencies = [
  "tokio-util",
  "tower",
  "tracing",
+ "tracing-subscriber",
  "zip",
 ]
 

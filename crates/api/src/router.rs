@@ -59,6 +59,10 @@ pub fn build_router(state: AppState) -> Router {
         // Setup
         .route("/api/setup/status", get(crate::setup::get_setup_status))
         .route("/api/setup/config", get(crate::setup::get_setup_config).put(crate::setup::save_setup_config))
+        .route(
+            "/api/setup/rclone-s3",
+            get(crate::setup_rclone_s3::get_rclone_s3).put(crate::setup_rclone_s3::put_rclone_s3),
+        )
         .route("/api/setup/run", post(crate::setup::run_setup))
         .route("/api/setup/run-on-restart", post(crate::setup::run_on_restart))
         .route("/api/setup/phases", get(crate::setup::get_setup_phases))
