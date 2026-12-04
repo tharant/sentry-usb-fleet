@@ -466,11 +466,14 @@ fn request_is_authorized(auth: &AuthState, req: &Request) -> Result<(), Denied> 
         Bearer::Token(token) => token,
         Bearer::Absent | Bearer::Malformed => return Err(Denied::Unauthorized),
     };
-    if !auth.tokens().verify(token, chrono::Utc::now().timestamp()) {
-        return Err(Denied::Unauthorized);
-    }
+    // Scope first, so a token used on a forbidden route isn't recorded as
+    // used. Unknown tokens on forbidden routes get 403 too, which reveals
+    // only the allowlist, not whether a token is valid.
     if !crate::api_tokens::bearer_may_use(req.method(), req.uri().path()) {
         return Err(Denied::TokenNotAllowed);
+    }
+    if !auth.tokens().verify(token, chrono::Utc::now().timestamp()) {
+        return Err(Denied::Unauthorized);
     }
     Ok(())
 }

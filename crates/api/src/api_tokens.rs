@@ -83,6 +83,9 @@ struct StoreState {
     records: Vec<TokenRecord>,
     /// lastUsedAt as last written to disk, per token id.
     persisted_last_used: HashMap<String, Option<i64>>,
+    /// Set when the token file exists but couldn't be read or parsed.
+    /// Writing would replace tokens we couldn't load, so writes refuse.
+    load_error: Option<String>,
 }
 
 pub struct TokenStore {
@@ -103,16 +106,21 @@ impl TokenStore {
     /// store; nothing is written until the first token is created.
     pub fn open(path: impl Into<PathBuf>) -> Self {
         let path = path.into();
-        let records: Vec<TokenRecord> = match std::fs::read_to_string(&path) {
-            Ok(data) => serde_json::from_str(&data).unwrap_or_else(|e| {
-                warn!(
-                    "[auth] ignoring unreadable API token file {}: {}",
-                    path.display(),
-                    e
+        let loaded = match std::fs::read_to_string(&path) {
+            Ok(data) => serde_json::from_str(&data).map_err(|e| e.to_string()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(e) => Err(e.to_string()),
+        };
+        let (records, load_error): (Vec<TokenRecord>, _) = match loaded {
+            Ok(records) => (records, None),
+            Err(e) => {
+                let message = format!(
+                    "API token file {} is unreadable ({e}); fix or remove it to manage tokens",
+                    path.display()
                 );
-                Vec::new()
-            }),
-            Err(_) => Vec::new(),
+                warn!("[auth] {}", message);
+                (Vec::new(), Some(message))
+            }
         };
         if !records.is_empty() {
             info!("[auth] Loaded {} API token(s)", records.len());
@@ -126,6 +134,7 @@ impl TokenStore {
             state: Mutex::new(StoreState {
                 records,
                 persisted_last_used,
+                load_error,
             }),
         }
     }
@@ -158,6 +167,9 @@ impl TokenStore {
         let token = format!("{TOKEN_PREFIX}{}", hex::encode(secret));
 
         let mut state = self.lock();
+        if let Some(e) = &state.load_error {
+            return Err(CreateError::Storage(e.clone()));
+        }
         let id = loop {
             let mut raw = [0u8; 4];
             rng.fill(&mut raw)
@@ -297,15 +309,26 @@ pub(crate) fn is_well_formed(token: &str) -> bool {
 
 /// Whether a request authenticated only by an API token may reach `path`.
 ///
-/// Tokens are for scripts and Shortcuts: lock chimes (but not uploading or
-/// deleting them, nor the community admin endpoints), status, Away Mode and
-/// Travel Mode. Anything else, including the terminal, setup, files, system,
-/// updates, config and token management, needs the web login.
+/// Least privilege, since tokens cross the LAN over plain HTTP: tokens can
+/// read status and trigger actions, never change settings. Allowed:
+///
+/// - `GET /api/status`
+/// - lock chimes: `GET list`, `GET ble-shift-state`, `POST activate/{f}`,
+///   `POST activate-ass/{f}`, `POST activate-by-name`, `POST clear-active`,
+///   `POST clear-ass-active`, `POST randomize`, `POST randomize-on-connect`
+/// - Away Mode: `POST enable`, `POST disable`, `DELETE /api/away-mode`,
+///   `GET status`, `POST mode` (not `config`, which holds the home location)
+/// - Travel Mode: `GET status`, `POST /api/travel-mode`
+///
+/// Everything else (uploads, deletes, volumes, random-config, the community
+/// library, terminal, setup, files, system, updates, config, token
+/// management) needs the web login.
 pub(crate) fn bearer_may_use(method: &Method, path: &str) -> bool {
+    let get = *method == Method::GET;
+    let post = *method == Method::POST;
     // Routes match the raw path literally (percent-encoded chime names like
-    // `Darth%20Vader.wav` are fine), so a percent-encoded `upload` or `admin`
-    // never reaches those handlers. Empty and dot segments are refused anyway
-    // in case anything in front of the router ever normalises paths.
+    // `Darth%20Vader.wav` are fine). Empty and dot segments are refused in
+    // case anything in front of the router ever normalises paths.
     if path.contains("//")
         || path
             .split('/')
@@ -313,27 +336,31 @@ pub(crate) fn bearer_may_use(method: &Method, path: &str) -> bool {
     {
         return false;
     }
-    if path == "/api/status" {
-        return true;
-    }
-    for prefix in ["/api/away-mode", "/api/travel-mode"] {
-        if path == prefix
-            || path
+    if let Some(chime) = path.strip_prefix("/api/lockchime/") {
+        let named = |prefix: &str| {
+            chime
                 .strip_prefix(prefix)
-                .is_some_and(|rest| rest.starts_with('/'))
-        {
-            return true;
-        }
+                .is_some_and(|file| !file.is_empty() && !file.contains('/'))
+        };
+        return match chime {
+            "list" | "ble-shift-state" => get,
+            "activate-by-name"
+            | "clear-active"
+            | "clear-ass-active"
+            | "randomize"
+            | "randomize-on-connect" => post,
+            _ => post && (named("activate/") || named("activate-ass/")),
+        };
     }
-    if let Some(rest) = path.strip_prefix("/api/lockchime/") {
-        if *method == Method::DELETE {
-            return false;
-        }
-        return !(rest == "upload"
-            || rest == "community/upload"
-            || rest.starts_with("community/admin/"));
+    match path {
+        "/api/status" | "/api/away-mode/status" | "/api/travel-mode/status" => get,
+        "/api/away-mode/enable"
+        | "/api/away-mode/disable"
+        | "/api/away-mode/mode"
+        | "/api/travel-mode" => post,
+        "/api/away-mode" => *method == Method::DELETE,
+        _ => false,
     }
-    false
 }
 
 fn json_error(status: StatusCode, message: &str) -> Response {
@@ -428,6 +455,8 @@ pub async fn revoke_token(
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
 ) -> Response {
+    // Intentional: without a web login the whole API is open, so stored
+    // tokens can still be cleaned up without a session.
     if auth.auth_required() {
         if let Some(denied) = require_session(&auth, &headers) {
             return denied;
@@ -602,6 +631,20 @@ mod tests {
     }
 
     #[test]
+    fn unreadable_token_file_is_never_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("api-tokens.json");
+        std::fs::write(&path, "{ not json").unwrap();
+        let store = TokenStore::open(&path);
+        assert!(store.list().is_empty());
+        assert!(matches!(
+            store.create("x", NOW),
+            Err(CreateError::Storage(_))
+        ));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{ not json");
+    }
+
+    #[test]
     fn token_format_is_strict() {
         let hex64 = "0123456789abcdef".repeat(4);
         assert!(is_well_formed(&format!("sut_{hex64}")));
@@ -620,11 +663,19 @@ mod tests {
         for (method, path) in [
             (&get, "/api/status"),
             (&get, "/api/lockchime/list"),
+            (&get, "/api/lockchime/ble-shift-state"),
             (&post, "/api/lockchime/activate/Darth%20Vader.wav"),
+            (&post, "/api/lockchime/activate-ass/Beep.wav"),
             (&post, "/api/lockchime/activate-by-name"),
+            (&post, "/api/lockchime/clear-active"),
+            (&post, "/api/lockchime/clear-ass-active"),
             (&post, "/api/lockchime/randomize"),
+            (&post, "/api/lockchime/randomize-on-connect"),
             (&post, "/api/away-mode/enable"),
+            (&post, "/api/away-mode/disable"),
             (&Method::DELETE, "/api/away-mode"),
+            (&get, "/api/away-mode/status"),
+            (&post, "/api/away-mode/mode"),
             (&get, "/api/travel-mode/status"),
             (&post, "/api/travel-mode"),
         ] {
@@ -647,7 +698,19 @@ mod tests {
             (&post, "/api/lockchime/upload"),
             (&post, "/api/lockchime/community/upload"),
             (&post, "/api/lockchime/community/admin/validate"),
+            (&get, "/api/lockchime/community/library"),
+            (&get, "/api/lockchime/community/stream/abc"),
+            (&post, "/api/lockchime/community/download/abc"),
+            (&Method::PUT, "/api/lockchime/volume/Darth.wav"),
+            (&get, "/api/lockchime/random-config"),
+            (&Method::PUT, "/api/lockchime/random-config"),
             (&Method::DELETE, "/api/lockchime/Darth.wav"),
+            (&get, "/api/lockchime/activate/Darth.wav"),
+            (&post, "/api/lockchime/activate/"),
+            (&post, "/api/lockchime/list"),
+            (&get, "/api/away-mode/config"),
+            (&Method::PUT, "/api/away-mode/config"),
+            (&get, "/api/away-mode/enable"),
             (&post, "/api/lockchime/../terminal"),
             (&post, "/api/lockchime//x"),
             (&post, "/api/lockchime/./upload"),
@@ -817,6 +880,18 @@ mod tests {
             assert_eq!(status, StatusCode::FORBIDDEN, "{path}");
             assert_eq!(body["error"], "API tokens can't use this endpoint");
         }
+    }
+
+    #[tokio::test]
+    async fn forbidden_route_does_not_count_as_use() {
+        let dir = tempfile::tempdir().unwrap();
+        let auth = auth_with_store(&dir);
+        let created = auth.tokens().create("x", NOW).unwrap();
+        let header = format!("Bearer {}", created.token);
+        let mut call = Call::new(Method::GET, "/api/terminal");
+        call.bearer = Some(&header);
+        assert_eq!(send(app(&auth), call).await.0, StatusCode::FORBIDDEN);
+        assert_eq!(auth.tokens().list()[0].last_used_at, None);
     }
 
     #[tokio::test]
