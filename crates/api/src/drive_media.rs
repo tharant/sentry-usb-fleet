@@ -13,7 +13,10 @@ use std::path::{Path, PathBuf};
 use axum::Json;
 use axum::extract::{Path as UrlPath, State};
 use axum::http::StatusCode;
-use chrono::NaiveDateTime;
+use chrono::{DateTime, NaiveDateTime, Utc};
+use sentryusb_archive_media::{
+    Backend, S3Target, SignError, Unstreamable, load_backend, object_key, presign_get,
+};
 use serde_json::{Value, json};
 
 use crate::router::AppState;
@@ -32,10 +35,10 @@ pub(crate) const CAMERAS: [&str; 6] = [
 ];
 
 /// Where one camera file lives, as far as this request can tell.
-// The archived variants are produced by Package D's resolver; wave 1 has no
-// archive, so only `Gone` is ever constructed here.
-#[allow(dead_code)]
 pub(crate) enum Resolved {
+    // No resolver produces this yet; a future one might serve archived
+    // files back through the Pi.
+    #[allow(dead_code)]
     Local(String),
     Archived {
         url: String,
@@ -47,13 +50,12 @@ pub(crate) enum Resolved {
 }
 
 /// Turns an archive-relative path into a playable URL, or says why not.
-/// Package D implements this over `archive_media`; wave 1 has no archive.
 pub(crate) trait ArchiveResolver {
     fn resolve(&self, rel: &str) -> Resolved;
     fn summary(&self) -> Value;
 }
 
-/// Wave 1: no archive is configured, so everything not on disk is gone.
+/// No archive is configured, so everything not on disk is gone.
 pub(crate) struct NoArchive;
 
 impl ArchiveResolver for NoArchive {
@@ -64,6 +66,232 @@ impl ArchiveResolver for NoArchive {
     fn summary(&self) -> Value {
         json!({ "kind": "none", "streamable": false })
     }
+}
+
+/// Which clip categories `archiveloop` moves to the archive. A file of a
+/// category it keeps on the Pi is simply gone once Tesla rotates it out.
+pub(crate) struct ArchivePolicy {
+    recent: bool,
+    saved: bool,
+    sentry: bool,
+    track_mode: bool,
+}
+
+impl ArchivePolicy {
+    /// Same reading as `run/archiveloop`: `[ "${FLAG:-default}" = "true" ]`.
+    pub(crate) fn from_conf(conf: &HashMap<String, String>) -> Self {
+        let flag = |key: &str, default: bool| match conf.get(key).map(String::as_str) {
+            None | Some("") => default,
+            Some(value) => value == "true",
+        };
+        ArchivePolicy {
+            recent: flag("ARCHIVE_RECENTCLIPS", false),
+            saved: flag("ARCHIVE_SAVEDCLIPS", true),
+            sentry: flag("ARCHIVE_SENTRYCLIPS", true),
+            track_mode: flag("ARCHIVE_TRACKMODECLIPS", true),
+        }
+    }
+
+    /// `rel` is relative to the TeslaCam root, as `archive_rel` builds it.
+    pub(crate) fn archives(&self, rel: &str) -> bool {
+        match rel.split('/').next() {
+            Some("RecentClips") => self.recent,
+            Some("SavedClips") => self.saved,
+            Some("SentryClips") => self.sentry,
+            Some("TeslaTrackMode") => self.track_mode,
+            _ => false,
+        }
+    }
+}
+
+/// Presigned URLs are dated this far back, so a Pi clock running up to five
+/// minutes fast still yields a URL the object store accepts as valid now.
+const SKEW_BACKDATE_S: i64 = 300;
+/// How long the browser may use a URL, counted from the Pi's `now`.
+const URL_VALIDITY_S: i64 = 3600;
+
+/// An S3-compatible archive: files not on the Pi are presigned, never
+/// probed, so a file the store doesn't have surfaces as a tile error.
+pub(crate) struct S3Archive {
+    target: S3Target,
+    now: DateTime<Utc>,
+    policy: ArchivePolicy,
+}
+
+impl S3Archive {
+    pub(crate) fn new(target: S3Target, now: DateTime<Utc>, policy: ArchivePolicy) -> Self {
+        S3Archive {
+            target,
+            now,
+            policy,
+        }
+    }
+
+    fn sign(&self, key: &str) -> Result<String, SignError> {
+        presign_get(
+            &self.target,
+            key,
+            self.now - chrono::Duration::seconds(SKEW_BACKDATE_S),
+            (URL_VALIDITY_S + SKEW_BACKDATE_S) as u32,
+        )
+    }
+}
+
+impl ArchiveResolver for S3Archive {
+    fn resolve(&self, rel: &str) -> Resolved {
+        if !self.policy.archives(rel) {
+            return Resolved::Gone;
+        }
+        match self.sign(&object_key(&self.target, rel)) {
+            Ok(url) => Resolved::Archived {
+                url,
+                expires_at: self.now.timestamp() + URL_VALIDITY_S,
+            },
+            Err(SignError::Clock) => Resolved::Unstreamable("clock"),
+        }
+    }
+
+    fn summary(&self) -> Value {
+        // The signer owns the clock rule; ask it rather than repeat it.
+        let streamable = self.sign("").is_ok();
+        json!({ "kind": "s3", "streamable": streamable })
+    }
+}
+
+/// An archive that exists but can't be streamed from (not S3, or an S3
+/// remote this process can't read).
+pub(crate) struct UnstreamableArchive {
+    kind: String,
+    reason: &'static str,
+    policy: ArchivePolicy,
+}
+
+impl ArchiveResolver for UnstreamableArchive {
+    fn resolve(&self, rel: &str) -> Resolved {
+        if self.policy.archives(rel) {
+            Resolved::Unstreamable(self.reason)
+        } else {
+            Resolved::Gone
+        }
+    }
+
+    fn summary(&self) -> Value {
+        json!({ "kind": self.kind, "streamable": false })
+    }
+}
+
+/// The resolver for the configured archive backend.
+pub(crate) fn resolver_for(
+    backend: Backend,
+    policy: ArchivePolicy,
+    now: DateTime<Utc>,
+) -> Box<dyn ArchiveResolver + Send> {
+    match backend {
+        Backend::S3(target) => Box::new(S3Archive::new(target, now, policy)),
+        Backend::Unstreamable { kind, reason } => {
+            let reason = match reason {
+                Unstreamable::Backend => "backend",
+                Unstreamable::Config => "config",
+                Unstreamable::None => return Box::new(NoArchive),
+            };
+            Box::new(UnstreamableArchive {
+                kind,
+                reason,
+                policy,
+            })
+        }
+    }
+}
+
+const RCLONE_CONF: &str = "/root/.config/rclone/rclone.conf";
+
+/// Read the archive settings fresh for each request, so a wizard re-run
+/// takes effect without a restart.
+fn load_resolver(now: DateTime<Utc>) -> Box<dyn ArchiveResolver + Send> {
+    let Ok((active, _)) = sentryusb_config::parse_file(sentryusb_config::find_config_path()) else {
+        return Box::new(NoArchive);
+    };
+    let rclone = std::fs::read_to_string(RCLONE_CONF).ok();
+    resolver_for(
+        load_backend(&active, rclone.as_deref()),
+        ArchivePolicy::from_conf(&active),
+        now,
+    )
+}
+
+/// Every car records these four; pillar cameras came with HW4.
+const BASE_CAMERAS: [&str; 4] = ["front", "back", "left_repeater", "right_repeater"];
+const PILLARS: [&str; 2] = ["left_pillar", "right_pillar"];
+
+/// The cameras this car records, for clips the Pi no longer holds: the base
+/// four, plus the pillars if any clip still on the Pi has one. The scan
+/// runs once per TeslaCam root per process; a tree with no camera files at
+/// all isn't cached, so the answer improves once clips arrive.
+fn detected_cameras(root: &Path) -> HashSet<&'static str> {
+    static CACHE: std::sync::Mutex<Option<HashMap<PathBuf, HashSet<&'static str>>>> =
+        std::sync::Mutex::new(None);
+    if let Some(cameras) = CACHE
+        .lock()
+        .ok()
+        .and_then(|cache| cache.as_ref()?.get(root).cloned())
+    {
+        return cameras;
+    }
+
+    let (seen_any, pillars) = scan_for_pillars(root);
+    let mut cameras: HashSet<&'static str> = BASE_CAMERAS.into_iter().collect();
+    cameras.extend(pillars);
+    if seen_any && let Ok(mut cache) = CACHE.lock() {
+        cache
+            .get_or_insert_with(HashMap::new)
+            .insert(root.to_path_buf(), cameras.clone());
+    }
+    cameras
+}
+
+/// Walks `<category>/<dir>/*.mp4` (and flat RecentClips files). Returns
+/// whether any camera file was seen, and the pillar cameras found. Stops as
+/// soon as both pillars turn up.
+fn scan_for_pillars(root: &Path) -> (bool, HashSet<&'static str>) {
+    let mut seen_any = false;
+    let mut pillars = HashSet::new();
+    for category in ["RecentClips", "SavedClips", "SentryClips", "TeslaTrackMode"] {
+        let Ok(entries) = std::fs::read_dir(root.join(category)) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let names: Vec<OsString> = if path.is_dir() {
+                std::fs::read_dir(&path)
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .map(|file| file.file_name())
+                    .collect()
+            } else {
+                vec![entry.file_name()]
+            };
+            for name in names {
+                let Some(camera) = file_camera(&name.to_string_lossy()) else {
+                    continue;
+                };
+                seen_any = true;
+                if PILLARS.contains(&camera) {
+                    pillars.insert(camera);
+                }
+            }
+            if pillars.len() == PILLARS.len() {
+                return (seen_any, pillars);
+            }
+        }
+    }
+    (seen_any, pillars)
+}
+
+fn file_camera(name: &str) -> Option<&'static str> {
+    CAMERAS
+        .into_iter()
+        .find(|camera| name.ends_with(&format!("-{camera}.mp4")))
 }
 
 /// Resolve every camera file of a drive.
@@ -80,8 +308,11 @@ pub(crate) fn drive_media(
 ) -> Value {
     let mut dirs: HashMap<PathBuf, HashSet<OsString>> = HashMap::new();
     // A camera that is gone in every clip of the drive is not part of this
-    // car at all (a HW3 drive has no pillars), so leave its tile out.
-    let mut present: HashSet<&'static str> = HashSet::new();
+    // car at all (a HW3 drive has no pillars), so leave its tile out. The
+    // archive is never probed, so an archived entry only proves the camera
+    // exists if this car records it (`detected_cameras`).
+    let mut local: HashSet<&'static str> = HashSet::new();
+    let mut remote: HashSet<&'static str> = HashSet::new();
     let mut clips = Vec::new();
 
     for file in files {
@@ -106,10 +337,15 @@ pub(crate) fn drive_media(
 
         let mut cameras = Vec::new();
         for camera in CAMERAS {
-            let (value, is_present) =
-                resolve_camera(file, camera, teslacam_root, &mut dirs, archive);
-            if is_present {
-                present.insert(camera);
+            let (value, found) = resolve_camera(file, camera, teslacam_root, &mut dirs, archive);
+            match found {
+                Found::Local => {
+                    local.insert(camera);
+                }
+                Found::Remote => {
+                    remote.insert(camera);
+                }
+                Found::Nowhere => {}
             }
             cameras.push((camera, value));
         }
@@ -123,6 +359,12 @@ pub(crate) fn drive_media(
             "durationMs": duration_ms,
             "cameras": map,
         }));
+    }
+
+    let mut present = local;
+    if !remote.is_subset(&present) {
+        let detected = detected_cameras(teslacam_root);
+        present.extend(remote.intersection(&detected));
     }
 
     // Drop cameras that never appeared anywhere in the drive.
@@ -142,39 +384,47 @@ pub(crate) fn drive_media(
     })
 }
 
-/// One camera of one clip: the first resolvable source, and whether the
-/// camera exists at all.
+/// Where a camera's file was found.
+enum Found {
+    Local,
+    /// Assumed to be in the archive; never checked.
+    Remote,
+    Nowhere,
+}
+
+/// One camera of one clip: the first resolvable source, and where it was
+/// found.
 fn resolve_camera(
     file: &str,
     camera: &str,
     teslacam_root: &Path,
     dirs: &mut HashMap<PathBuf, HashSet<OsString>>,
     archive: &dyn ArchiveResolver,
-) -> (Value, bool) {
+) -> (Value, Found) {
     if let Some(local) = local_rel(file)
         .and_then(|rel| camera_rel(&rel, camera))
         .filter(|rel| local_exists(teslacam_root, rel, dirs))
     {
         return (
             json!({ "state": "local", "url": format!("/TeslaCam/{local}") }),
-            true,
+            Found::Local,
         );
     }
 
     let Some(rel) = camera_rel(&archive_rel(file), camera) else {
-        return (json!({ "state": "gone" }), false);
+        return (json!({ "state": "gone" }), Found::Nowhere);
     };
     match archive.resolve(&rel) {
-        Resolved::Local(url) => (json!({ "state": "local", "url": url }), true),
+        Resolved::Local(url) => (json!({ "state": "local", "url": url }), Found::Local),
         Resolved::Archived { url, expires_at } => (
             json!({ "state": "archived", "url": url, "expiresAt": expires_at }),
-            true,
+            Found::Remote,
         ),
         Resolved::Unstreamable(reason) => (
             json!({ "state": "archived", "streamable": false, "reason": reason }),
-            true,
+            Found::Remote,
         ),
-        Resolved::Gone => (json!({ "state": "gone" }), false),
+        Resolved::Gone => (json!({ "state": "gone" }), Found::Nowhere),
     }
 }
 
@@ -185,7 +435,8 @@ pub async fn drive_media_handler(
 ) -> (StatusCode, Json<Value>) {
     let store = state.drives.store.clone();
     tokio::task::spawn_blocking(move || {
-        drive_media_blocking(store, id, Path::new(TESLACAM_ROOT), &NoArchive)
+        let archive = load_resolver(Utc::now());
+        drive_media_blocking(store, id, Path::new(TESLACAM_ROOT), archive.as_ref())
     })
     .await
     .unwrap_or_else(|_| {
@@ -569,6 +820,364 @@ mod tests {
             json!({ "kind": "none", "streamable": false })
         );
         assert!(media["serverNow"].is_number());
+    }
+
+    fn s3_target() -> S3Target {
+        S3Target {
+            endpoint: "http://10.0.1.25:3900".into(),
+            region: "garage".into(),
+            access_key_id: "AKIAIOSFODNN7EXAMPLE".into(),
+            secret_access_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".into(),
+            path_style: true,
+            bucket: "sentry".into(),
+            prefix: "cam".into(),
+        }
+    }
+
+    fn noon() -> DateTime<Utc> {
+        "2026-12-03T12:00:00Z".parse().unwrap()
+    }
+
+    /// Every category archived, RecentClips included.
+    fn archive_all() -> ArchivePolicy {
+        ArchivePolicy::from_conf(&HashMap::from([(
+            "ARCHIVE_RECENTCLIPS".to_string(),
+            "true".to_string(),
+        )]))
+    }
+
+    fn s3(now: DateTime<Utc>) -> S3Archive {
+        S3Archive::new(s3_target(), now, archive_all())
+    }
+
+    fn one_clip_media(root: &Path, file: &str, archive: &dyn ArchiveResolver) -> Value {
+        let file = file.to_string();
+        drive_media(
+            std::slice::from_ref(&file),
+            &spans(&[(&file, 60_000)]),
+            drive_start(),
+            root,
+            archive,
+        )
+    }
+
+    const RECENT_FRONT: &str = "2025-01-15/2025-01-15_12-30-45-front.mp4";
+
+    #[test]
+    fn archived_camera_gets_presigned_url_and_expiry() {
+        let root = TempDir::new().unwrap();
+        let media = one_clip_media(root.path(), RECENT_FRONT, &s3(noon()));
+        let front = &media["clips"][0]["cameras"]["front"];
+        assert_eq!(front["state"], "archived");
+        let url = front["url"].as_str().unwrap();
+        assert!(
+            url.starts_with(
+                "http://10.0.1.25:3900/sentry/cam/RecentClips/2025-01-15/2025-01-15_12-30-45-front.mp4?"
+            ),
+            "{url}"
+        );
+        assert!(url.contains("X-Amz-Signature="), "{url}");
+        assert_eq!(front["expiresAt"], noon().timestamp() + 3600);
+    }
+
+    #[test]
+    fn archived_url_is_backdated_for_skew() {
+        let root = TempDir::new().unwrap();
+        let media = one_clip_media(root.path(), RECENT_FRONT, &s3(noon()));
+        let front = &media["clips"][0]["cameras"]["front"];
+        let url = front["url"].as_str().unwrap();
+        assert!(url.contains("X-Amz-Date=20261203T115500Z"), "{url}");
+        assert!(url.contains("X-Amz-Expires=3900"), "{url}");
+        assert_eq!(front["expiresAt"], noon().timestamp() + 3600);
+    }
+
+    #[test]
+    fn non_s3_backend_reports_backend_reason() {
+        let root = TempDir::new().unwrap();
+        let resolver = resolver_for(
+            Backend::Unstreamable {
+                kind: "cifs".into(),
+                reason: Unstreamable::Backend,
+            },
+            archive_all(),
+            noon(),
+        );
+        let media = one_clip_media(root.path(), RECENT_FRONT, resolver.as_ref());
+        assert_eq!(
+            media["clips"][0]["cameras"]["front"],
+            json!({ "state": "archived", "streamable": false, "reason": "backend" })
+        );
+        assert_eq!(
+            media["archive"],
+            json!({ "kind": "cifs", "streamable": false })
+        );
+    }
+
+    #[test]
+    fn unreadable_rclone_remote_reports_config_reason() {
+        let root = TempDir::new().unwrap();
+        let resolver = resolver_for(
+            Backend::Unstreamable {
+                kind: "rclone".into(),
+                reason: Unstreamable::Config,
+            },
+            archive_all(),
+            noon(),
+        );
+        let media = one_clip_media(root.path(), RECENT_FRONT, resolver.as_ref());
+        assert_eq!(media["clips"][0]["cameras"]["front"]["reason"], "config");
+        assert_eq!(
+            media["archive"],
+            json!({ "kind": "rclone", "streamable": false })
+        );
+    }
+
+    #[test]
+    fn no_archive_reports_gone_and_kind_none() {
+        let root = TempDir::new().unwrap();
+        write_clip(
+            root.path(),
+            "RecentClips/2025-01-15",
+            "2025-01-15_12-30-45",
+            &["front"],
+        );
+        let resolver = resolver_for(
+            Backend::Unstreamable {
+                kind: "none".into(),
+                reason: Unstreamable::None,
+            },
+            archive_all(),
+            noon(),
+        );
+        let first = RECENT_FRONT.to_string();
+        let second = "2025-01-15/2025-01-15_12-31-45-front.mp4".to_string();
+        let media = drive_media(
+            &[first.clone(), second.clone()],
+            &spans(&[(&first, 60_000), (&second, 60_000)]),
+            drive_start(),
+            root.path(),
+            resolver.as_ref(),
+        );
+        assert_eq!(media["clips"][1]["cameras"]["front"]["state"], "gone");
+        assert_eq!(
+            media["archive"],
+            json!({ "kind": "none", "streamable": false })
+        );
+    }
+
+    #[test]
+    fn bad_clock_reports_clock() {
+        let root = TempDir::new().unwrap();
+        let unset: DateTime<Utc> = "1970-01-01T00:03:00Z".parse().unwrap();
+        let media = one_clip_media(root.path(), RECENT_FRONT, &s3(unset));
+        assert_eq!(
+            media["clips"][0]["cameras"]["front"],
+            json!({ "state": "archived", "streamable": false, "reason": "clock" })
+        );
+        assert_eq!(
+            media["archive"],
+            json!({ "kind": "s3", "streamable": false })
+        );
+    }
+
+    #[test]
+    fn partial_archive_mixes_local_and_archived() {
+        let root = TempDir::new().unwrap();
+        write_clip(
+            root.path(),
+            "RecentClips/2025-01-15",
+            "2025-01-15_12-30-45",
+            &["front"],
+        );
+        let media = one_clip_media(root.path(), RECENT_FRONT, &s3(noon()));
+        let cameras = &media["clips"][0]["cameras"];
+        assert_eq!(cameras["front"]["state"], "local");
+        assert_eq!(cameras["back"]["state"], "archived");
+        assert!(
+            cameras["back"]["url"]
+                .as_str()
+                .unwrap()
+                .contains("2025-01-15_12-30-45-back.mp4?")
+        );
+    }
+
+    #[test]
+    fn archive_block_reflects_backend() {
+        let root = TempDir::new().unwrap();
+        let resolver = resolver_for(Backend::S3(s3_target()), archive_all(), noon());
+        let media = one_clip_media(root.path(), RECENT_FRONT, resolver.as_ref());
+        assert_eq!(
+            media["archive"],
+            json!({ "kind": "s3", "streamable": true })
+        );
+        assert_eq!(media["clips"][0]["cameras"]["front"]["state"], "archived");
+    }
+
+    #[test]
+    fn recent_clips_not_archived_by_default_are_gone() {
+        let root = TempDir::new().unwrap();
+        write_clip(
+            root.path(),
+            "RecentClips/2025-01-15",
+            "2025-01-15_12-30-45",
+            &["front", "back"],
+        );
+        write_clip(
+            root.path(),
+            "RecentClips/2025-01-15",
+            "2025-01-15_12-31-45",
+            &["front"],
+        );
+        let archive = S3Archive::new(
+            s3_target(),
+            noon(),
+            ArchivePolicy::from_conf(&HashMap::new()),
+        );
+        let first = RECENT_FRONT.to_string();
+        let second = "2025-01-15/2025-01-15_12-31-45-front.mp4".to_string();
+        let saved = "SavedClips/2025-01-15_12-33-00/2025-01-15_12-32-45-front.mp4".to_string();
+        let media = drive_media(
+            &[first.clone(), second.clone(), saved.clone()],
+            &spans(&[(&first, 60_000), (&second, 60_000), (&saved, 60_000)]),
+            drive_start(),
+            root.path(),
+            &archive,
+        );
+        let clips = media["clips"].as_array().unwrap();
+        assert_eq!(clips[1]["cameras"]["back"]["state"], "gone");
+        // Saved clips are archived unless switched off.
+        assert_eq!(clips[2]["cameras"]["back"]["state"], "archived");
+    }
+
+    #[test]
+    fn archive_policy_follows_archiveloop_flags() {
+        let policy = ArchivePolicy::from_conf(&HashMap::new());
+        assert!(!policy.archives("RecentClips/2025-01-15/a-front.mp4"));
+        assert!(policy.archives("SavedClips/e/a-front.mp4"));
+        assert!(policy.archives("SentryClips/e/a-front.mp4"));
+        assert!(policy.archives("TeslaTrackMode/e/a-front.mp4"));
+
+        let conf: HashMap<String, String> = [
+            ("ARCHIVE_RECENTCLIPS", "true"),
+            ("ARCHIVE_SAVEDCLIPS", "false"),
+            ("ARCHIVE_SENTRYCLIPS", "false"),
+            ("ARCHIVE_TRACKMODECLIPS", ""),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        let policy = ArchivePolicy::from_conf(&conf);
+        assert!(policy.archives("RecentClips/2025-01-15/a-front.mp4"));
+        assert!(!policy.archives("SavedClips/e/a-front.mp4"));
+        assert!(!policy.archives("SentryClips/e/a-front.mp4"));
+        // archiveloop reads `${ARCHIVE_TRACKMODECLIPS:-true}`: empty is the default.
+        assert!(policy.archives("TeslaTrackMode/e/a-front.mp4"));
+    }
+
+    const HW4: [&str; 6] = [
+        "front",
+        "back",
+        "left_repeater",
+        "right_repeater",
+        "left_pillar",
+        "right_pillar",
+    ];
+    const HW3: [&str; 4] = ["front", "back", "left_repeater", "right_repeater"];
+
+    fn sorted(mut cameras: Vec<String>) -> Vec<String> {
+        cameras.sort();
+        cameras
+    }
+
+    fn names(cameras: &[&str]) -> Vec<String> {
+        sorted(cameras.iter().map(|c| c.to_string()).collect())
+    }
+
+    #[test]
+    fn fully_archived_drive_uses_detected_camera_set() {
+        // A HW4 car: some other, newer clip is still on the Pi with pillars.
+        let hw4 = TempDir::new().unwrap();
+        write_clip(
+            hw4.path(),
+            "RecentClips/2025-02-01",
+            "2025-02-01_08-00-00",
+            &HW4,
+        );
+        let media = one_clip_media(hw4.path(), RECENT_FRONT, &s3(noon()));
+        assert_eq!(sorted(cameras_of(&media["clips"][0])), names(&HW4));
+
+        // A HW3 car: no pillar files anywhere, so no pillar tiles.
+        let hw3 = TempDir::new().unwrap();
+        write_clip(
+            hw3.path(),
+            "SentryClips/2025-02-01_08-00-00",
+            "2025-02-01_07-59-00",
+            &HW3,
+        );
+        let media = one_clip_media(hw3.path(), RECENT_FRONT, &s3(noon()));
+        assert_eq!(sorted(cameras_of(&media["clips"][0])), names(&HW3));
+
+        // Nothing local at all: the four cameras every car has.
+        let empty = TempDir::new().unwrap();
+        let media = one_clip_media(empty.path(), RECENT_FRONT, &s3(noon()));
+        assert_eq!(sorted(cameras_of(&media["clips"][0])), names(&HW3));
+    }
+
+    #[test]
+    fn unstreamable_archive_uses_detected_camera_set() {
+        let resolver = resolver_for(
+            Backend::Unstreamable {
+                kind: "rsync".into(),
+                reason: Unstreamable::Backend,
+            },
+            archive_all(),
+            noon(),
+        );
+        let hw3 = TempDir::new().unwrap();
+        write_clip(
+            hw3.path(),
+            "RecentClips/2025-02-01",
+            "2025-02-01_08-00-00",
+            &HW3,
+        );
+        let media = one_clip_media(hw3.path(), RECENT_FRONT, resolver.as_ref());
+        assert_eq!(sorted(cameras_of(&media["clips"][0])), names(&HW3));
+
+        let hw4 = TempDir::new().unwrap();
+        write_clip(
+            hw4.path(),
+            "RecentClips/2025-02-01",
+            "2025-02-01_08-00-00",
+            &HW4,
+        );
+        let media = one_clip_media(hw4.path(), RECENT_FRONT, resolver.as_ref());
+        assert_eq!(sorted(cameras_of(&media["clips"][0])), names(&HW4));
+    }
+
+    #[test]
+    fn locally_present_camera_is_kept_outside_the_detected_set() {
+        // The drive's own local pillar file counts, even if detection
+        // (cached from an earlier scan) did not see one.
+        let root = TempDir::new().unwrap();
+        write_clip(
+            root.path(),
+            "RecentClips/2025-01-15",
+            "2025-01-15_12-30-45",
+            &["front", "left_pillar"],
+        );
+        let first = RECENT_FRONT.to_string();
+        let second = "2025-01-15/2025-01-15_12-31-45-front.mp4".to_string();
+        let media = drive_media(
+            &[first.clone(), second.clone()],
+            &spans(&[(&first, 60_000), (&second, 60_000)]),
+            drive_start(),
+            root.path(),
+            &s3(noon()),
+        );
+        assert_eq!(
+            media["clips"][1]["cameras"]["left_pillar"]["state"],
+            "archived"
+        );
     }
 
     #[test]
