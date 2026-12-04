@@ -5,6 +5,9 @@ edition = "2024"
 
 [dependencies]
 anyhow = { workspace = true }
+chrono = { workspace = true }
+ring = "0.17"
+hex = "0.4"
 
 [lints]
 workspace = true
