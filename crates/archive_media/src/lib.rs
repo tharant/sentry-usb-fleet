@@ -8,8 +8,10 @@
 
 pub mod backend;
 pub mod rclone;
+pub mod sigv4;
 
 pub use backend::{Backend, S3Target, Unstreamable, load_backend};
 pub use rclone::{
     RcloneRemote, S3RemoteSpec, WIZARD_REMOTE, is_encrypted, parse_rclone_conf, upsert_s3_remote,
 };
+pub use sigv4::{MAX_EXPIRES_S, SignError, presign_get};
