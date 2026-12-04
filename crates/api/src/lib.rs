@@ -37,6 +37,7 @@ pub mod community;
 pub mod healthcheck;
 pub mod clips;
 pub mod clips_refresh;
+pub mod drive_media;
 pub mod teslacam_media;
 pub mod preferences;
 pub mod auto_update;

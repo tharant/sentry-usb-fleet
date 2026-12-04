@@ -274,6 +274,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/drives/safety-analytics", get(crate::drives_handler::safety_analytics))
         .route("/api/drives/migration-status", get(crate::drives_handler::migration_status))
         .route("/api/drives/{id}/tags", put(crate::drives_handler::set_drive_tags))
+        .route("/api/drives/{id}/media", get(crate::drive_media::drive_media_handler))
         .route(
             "/api/drives/{id}/battery-series",
             get(crate::drives_handler::battery_series),
