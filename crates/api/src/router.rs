@@ -56,6 +56,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/auth/login", post(crate::auth::handle_login))
         .route("/api/auth/logout", post(crate::auth::handle_logout))
         .route("/api/auth/check", get(crate::auth::handle_auth_check))
+        .route("/api/auth/tokens", get(crate::api_tokens::list_tokens).post(crate::api_tokens::create_token))
+        .route("/api/auth/tokens/{id}", delete(crate::api_tokens::revoke_token))
         // Setup
         .route("/api/setup/status", get(crate::setup::get_setup_status))
         .route("/api/setup/config", get(crate::setup::get_setup_config).put(crate::setup::save_setup_config))

@@ -1,4 +1,5 @@
 pub mod auth;
+pub mod api_tokens;
 pub mod ai_local_actions;
 pub mod ble;
 pub mod degraded;

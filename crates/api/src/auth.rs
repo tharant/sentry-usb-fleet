@@ -29,6 +29,9 @@ struct AuthInner {
     /// The Home Assistant integration's switch and access keys. A key opens
     /// `/api/integration/*` and nothing else; see `auth_middleware`.
     integration: crate::integration::Access,
+    /// Long-lived bearer tokens for scripts and companion clients. A token
+    /// opens only its allowlisted read-only routes; see `auth_middleware`.
+    tokens: crate::api_tokens::TokenStore,
 }
 
 /// Why a sign-in was turned away.
@@ -62,6 +65,7 @@ impl AuthState {
                 sessions: RwLock::new(HashMap::new()),
                 sessions_file,
                 integration,
+                tokens: crate::api_tokens::TokenStore::empty(),
             }),
         }
     }
@@ -82,18 +86,44 @@ impl AuthState {
         password: &str,
         integration_enabled: bool,
     ) -> Self {
+        Self::for_tests_with_tokens(folder, username, password, integration_enabled, crate::api_tokens::TokenStore::empty())
+    }
+
+    /// A state for tests with a supplied token store.
+    #[cfg(test)]
+    pub(crate) fn for_tests_with_tokens(
+        folder: Option<&Path>,
+        username: &str,
+        password: &str,
+        integration_enabled: bool,
+        tokens: crate::api_tokens::TokenStore,
+    ) -> Self {
         use crate::integration::keys::KeyStore;
         let login = (!username.is_empty() && !password.is_empty()).then_some((username, password));
         let keys = match folder {
             Some(folder) => KeyStore::in_folder(folder, login),
             None => KeyStore::in_memory(login),
         };
-        Self::with_login(username, password, PathBuf::new(), crate::integration::Access::new(integration_enabled, keys))
+        AuthState {
+            inner: std::sync::Arc::new(AuthInner {
+                username: username.to_string(),
+                password: password.to_string(),
+                sessions: RwLock::new(HashMap::new()),
+                sessions_file: PathBuf::new(),
+                integration: crate::integration::Access::new(integration_enabled, keys),
+                tokens,
+            }),
+        }
     }
 
     /// The Home Assistant integration's switch and access keys.
     pub fn integration(&self) -> &crate::integration::Access {
         &self.inner.integration
+    }
+
+    /// The API token store.
+    pub(crate) fn tokens(&self) -> &crate::api_tokens::TokenStore {
+        &self.inner.tokens
     }
 
     /// The one check of a username and password: the web login and the Home
@@ -303,7 +333,16 @@ pub fn init_auth() -> AuthState {
         crate::integration::enabled_in(&active),
         integration_keys(login),
     );
-    let state = AuthState::with_login(&username, &password, sessions_file, integration);
+    let state = AuthState {
+        inner: std::sync::Arc::new(AuthInner {
+            username,
+            password,
+            sessions: RwLock::new(HashMap::new()),
+            sessions_file,
+            integration,
+            tokens: crate::api_tokens::TokenStore::open(crate::api_tokens::API_TOKENS_PATH),
+        }),
+    };
 
     state.load_from_disk();
     state.start_cleanup_task();
@@ -396,10 +435,70 @@ pub async fn auth_middleware(
         return next.run(req).await;
     }
 
-    if has_valid_session(&auth, &req) {
-        return next.run(req).await;
+    match request_is_authorized(&auth, &req) {
+        Ok(()) => next.run(req).await,
+        Err(Denied::Unauthorized) => unauthorized(),
+        Err(Denied::TokenNotAllowed) => {
+            let body = serde_json::json!({"error": "API tokens can't use this endpoint"});
+            (StatusCode::FORBIDDEN, axum::response::Json(body)).into_response()
+        }
     }
-    unauthorized()
+}
+
+/// Why `request_is_authorized` refused a request.
+enum Denied {
+    /// No valid session or token: 401.
+    Unauthorized,
+    /// A valid API token outside its allowlist: 403.
+    TokenNotAllowed,
+}
+
+/// The one place that decides whether a non-loopback `/api` request may
+/// proceed once the exemptions above don't apply: a web session passes
+/// everywhere; an API token passes only on its allowlist
+/// (`api_tokens::bearer_may_use`) and gets 403 elsewhere. Anything else,
+/// including a malformed or unknown token, is 401.
+fn request_is_authorized(auth: &AuthState, req: &Request) -> Result<(), Denied> {
+    if session_from_headers(auth, req.headers()) {
+        return Ok(());
+    }
+    let token = match bearer_from_headers(req.headers()) {
+        Bearer::Token(token) => token,
+        Bearer::Absent | Bearer::Malformed => return Err(Denied::Unauthorized),
+    };
+    if !auth.tokens().verify(token, chrono::Utc::now().timestamp()) {
+        return Err(Denied::Unauthorized);
+    }
+    if !crate::api_tokens::bearer_may_use(req.method(), req.uri().path()) {
+        return Err(Denied::TokenNotAllowed);
+    }
+    Ok(())
+}
+
+enum Bearer<'a> {
+    Absent,
+    Malformed,
+    Token(&'a str),
+}
+
+/// `Authorization: Bearer sut_<64 hex>`, scheme case-insensitive. Any other
+/// Authorization value is malformed (401), never a server error.
+fn bearer_from_headers(headers: &axum::http::HeaderMap) -> Bearer<'_> {
+    let Some(value) = headers.get(axum::http::header::AUTHORIZATION) else {
+        return Bearer::Absent;
+    };
+    let Ok(value) = value.to_str() else {
+        return Bearer::Malformed;
+    };
+    let Some((scheme, token)) = value.trim().split_once(' ') else {
+        return Bearer::Malformed;
+    };
+    let token = token.trim();
+    if scheme.eq_ignore_ascii_case("bearer") && crate::api_tokens::is_well_formed(token) {
+        Bearer::Token(token)
+    } else {
+        Bearer::Malformed
+    }
 }
 
 /// Login gate for what is served outside `/api`: dashcam clips, the drive
@@ -433,8 +532,12 @@ fn is_loopback(req: &Request) -> bool {
 }
 
 fn has_valid_session(auth: &AuthState, req: &Request) -> bool {
-    let cookie_header = req
-        .headers()
+    session_from_headers(auth, req.headers())
+}
+
+/// True when the request carries a valid web UI session cookie.
+pub(crate) fn session_from_headers(auth: &AuthState, headers: &axum::http::HeaderMap) -> bool {
+    let cookie_header = headers
         .get("cookie")
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
@@ -463,7 +566,7 @@ fn extract_cookie<'a>(header: &'a str, name: &str) -> Option<&'a str> {
 }
 
 /// Constant-time byte comparison.
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }
