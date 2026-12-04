@@ -2606,6 +2606,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "sentryusb-archive-media"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+]
+
+[[package]]
 name = "sentryusb-ble-health"
 version = "0.1.0"
 dependencies = [
