@@ -6,6 +6,7 @@ pub mod backfill;
 pub mod blob;
 pub mod calc;
 pub mod charging;
+pub mod clip_index;
 // Clippy cleanup of db.rs waits for PR #263, which edits it.
 #[allow(
     clippy::chunks_exact_to_as_chunks,
@@ -38,6 +39,7 @@ pub mod syncguard;
 pub mod types;
 
 pub use backfill::{migration_status, MigrationStatus};
+pub use clip_index::IndexedClip;
 pub use db::{cleanup_legacy_mutable_files, DriveStore};
 pub use types::*;
 

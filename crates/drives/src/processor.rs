@@ -109,6 +109,57 @@ impl ClipOutcome {
     }
 }
 
+/// Index the clip group this file belongs to. Tesla writes one file per
+/// camera for a minute; the processor only scans `-front.mp4`, so look
+/// at the sibling names (same 19-char stamp) to record every camera.
+/// Runs before the driving gate: parked event clips and no-SEI copies
+/// must stay indexed even though they never become routes. Best-effort —
+/// the index is derived data and must never fail a clip.
+fn index_clip_group(store: &DriveStore, file: &str, full_path: &str) {
+    let rel = file.replace('\\', "/");
+    let Some((parent_rel, name)) = rel
+        .rsplit_once('/')
+        .map(|(parent, name)| (parent.to_string(), name.to_string()))
+    else {
+        // Flat legacy RecentClips name: no directory to scan.
+        if let Err(e) = store.index_clip(
+            &rel,
+            std::fs::metadata(full_path).ok().map(|m| m.len() as i64),
+        ) {
+            warn!("clip index: {}: {}", file, e);
+        }
+        return;
+    };
+    let Some(stamp) = name.get(..19) else {
+        return;
+    };
+
+    // Reading the current file's metadata is safe (extraction reads it
+    // next anyway); sibling metadata would follow snapshot symlinks and
+    // mount their images, which is exactly what the processor's scan
+    // avoids. Leave sibling sizes NULL for the backfill to fill in.
+    let mut items = vec![(
+        rel,
+        std::fs::metadata(full_path).ok().map(|m| m.len() as i64),
+    )];
+    if let Some(parent) = std::path::Path::new(full_path).parent() {
+        if let Ok(entries) = std::fs::read_dir(parent) {
+            for entry in entries.flatten() {
+                let Some(sibling) = entry.file_name().to_str().map(str::to_owned) else {
+                    continue;
+                };
+                if sibling == name || !sibling.starts_with(stamp) || !sibling.ends_with(".mp4") {
+                    continue;
+                }
+                items.push((format!("{parent_rel}/{sibling}"), None));
+            }
+        }
+    }
+    if let Err(e) = store.index_clips(&items) {
+        warn!("clip index: {}: {}", file, e);
+    }
+}
+
 /// Sync body of one clip — GPS extraction plus the add_route /
 /// mark_processed write transaction. Runs on the blocking pool.
 fn process_one_clip(store: &DriveStore, file: &str, full_path: &str) -> ClipOutcome {
@@ -119,6 +170,7 @@ fn process_one_clip(store: &DriveStore, file: &str, full_path: &str) -> ClipOutc
         no_sei_skipped: false,
         error: None,
     };
+    index_clip_group(store, file, full_path);
     // `add_route` accepts `date_dir: &str` — no need to materialize
     // an owned String just to take a slice of it.
     let date: &str = file.split('/').next().unwrap_or("");
@@ -1374,6 +1426,40 @@ mod tests {
         // Case sensitive — Tesla's folder names are exact.
         assert!(!is_event_folder("savedclips"));
         assert!(!is_event_folder("SAVEDCLIPS"));
+    }
+
+    /// The clip index fill runs before extraction and therefore before
+    /// the driving gate: a parked event clip that is rejected as a route
+    /// must still have every camera indexed for drive padding.
+    #[test]
+    fn process_one_clip_indexes_all_cameras_before_the_gate() {
+        let root = tempfile::TempDir::new().unwrap();
+        let clip_dir = root.path().join("TeslaCam");
+        let event_dir = clip_dir.join("SentryClips/2026-07-15_04-59-30");
+        std::fs::create_dir_all(&event_dir).unwrap();
+        let stamp = "2026-07-15_04-50-00";
+        for camera in crate::clip_index::CAMERAS {
+            std::fs::write(
+                event_dir.join(format!("{stamp}-{camera}.mp4")),
+                b"not a real mp4",
+            )
+            .unwrap();
+        }
+        let store = Arc::new(crate::db::DriveStore::open_memory().unwrap());
+        let file = format!("SentryClips/2026-07-15_04-59-30/{stamp}-front.mp4");
+        let full = event_dir.join(format!("{stamp}-front.mp4"));
+
+        // Extraction fails on the fake file; indexing must already have run.
+        process_one_clip(&store, &file, full.to_str().unwrap());
+
+        let rows = store.indexed_clips_between(0, i64::MAX).unwrap();
+        assert_eq!(rows.len(), 6, "every camera file in the group is indexed");
+        let mut cameras: Vec<_> = rows.iter().map(|r| r.camera.as_str()).collect();
+        cameras.sort();
+        let mut expected = crate::clip_index::CAMERAS.to_vec();
+        expected.sort();
+        assert_eq!(cameras, expected);
+        assert!(rows.iter().all(|r| r.category == "SentryClips" && r.dir == "2026-07-15_04-59-30"));
     }
 
     // -- archive-unmount race regression (2026-08-26 field incident) -------

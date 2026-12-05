@@ -348,6 +348,15 @@ async fn main() {
     }));
     let processor = Arc::new(processor);
 
+    // F8a one-time clip index seed. Derived data, separate from schema
+    // migrations: a startup background task with a /mutable marker so a
+    // failure logs and retries next boot instead of blocking the DB open.
+    sentryusb_drives::clip_index::spawn_backfill(
+        store.clone(),
+        std::path::PathBuf::from(sentryusb_drives::processor::Processor::DEFAULT_CLIP_DIR),
+        std::path::PathBuf::from(sentryusb_drives::clip_index::ARCHIVE_LIST),
+    );
+
     let drive_state = sentryusb_api::drives_handler::DriveState {
         store: store.clone(),
         processor: processor.clone(),

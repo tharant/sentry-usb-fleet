@@ -834,6 +834,18 @@ pub fn migrate(conn: &Connection) -> Result<()> {
         })?;
     }
 
+    // F8a clip index: derived data for drive padding, also outside the
+    // version gate (the table rebuilds from the tree + archive list).
+    for stmt in crate::clip_index::CLIP_INDEX_TABLE {
+        if is_index_ddl(stmt) {
+            try_create_index(conn, stmt, &truncate(stmt, 60))?;
+        } else {
+            conn.execute(stmt, []).with_context(|| {
+                format!("migrate: applying clip index DDL {:?}", truncate(stmt, 60))
+            })?;
+        }
+    }
+
     // Cloud charge-upload bookkeeping + mutable-sync dirty queue. Same
     // idempotent standalone-table treatment; see the const docs.
     for stmt in CHARGE_UPLOADS_TABLE
@@ -1147,6 +1159,45 @@ mod tests {
         migrate(&conn).unwrap();
         let t2 = meta_get(&conn, "created_at").unwrap();
         assert_eq!(t1, t2, "created_at must be stable across re-migrations");
+    }
+
+    #[test]
+    fn clip_index_table_created_idempotently_without_version_bump() {
+        let conn = open();
+        migrate(&conn).unwrap();
+        migrate(&conn).unwrap();
+
+        // Derived data rides the idempotent-DDL path, so the route-cache
+        // version key must not move for it.
+        assert_eq!(CURRENT_SCHEMA_VERSION, 24);
+
+        let mut stmt = conn.prepare("PRAGMA table_info(clip_index)").unwrap();
+        let columns: Vec<String> = stmt
+            .query_map([], |row| row.get::<_, String>(1))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(
+            columns,
+            vec!["rel", "ts", "category", "dir", "camera", "size", "indexed_at"]
+        );
+
+        let table_count: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='clip_index'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(table_count, 1);
+        let index_count: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type='index' AND name='clip_index_ts'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(index_count, 1);
     }
 
     #[test]
