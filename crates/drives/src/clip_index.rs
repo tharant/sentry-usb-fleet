@@ -330,6 +330,20 @@ impl DriveStore {
             Ok(out)
         })
     }
+
+    /// True when the DB has at least one indexed clip. The backfill
+    /// marker alone is not enough: a restored or rebuilt drive DB can
+    /// leave `/mutable` (and the marker) intact while `clip_index` is
+    /// empty, so the seed keys off marker **and** rows.
+    pub fn has_indexed_clips(&self) -> Result<bool> {
+        self.with_read_conn(|conn| -> Result<bool> {
+            let has: i64 =
+                conn.query_row("SELECT EXISTS(SELECT 1 FROM clip_index)", [], |row| {
+                    row.get(0)
+                })?;
+            Ok(has != 0)
+        })
+    }
 }
 
 /// `(TeslaCam-root-relative path, size in bytes when known)`.
@@ -452,10 +466,13 @@ fn index_rows(store: &DriveStore, rows: &ClipRows) -> Result<usize> {
     Ok(indexed)
 }
 
-/// One-time backfill body. Returns early (zero counts) when the marker
-/// exists; writes the marker only after both sources complete, so any
-/// error leaves it absent for the next boot to retry. Sync by design —
-/// callers run it on the blocking pool.
+/// One-time backfill body. Returns early (zero counts) only when the
+/// marker exists **and** the DB has at least one indexed clip: a restored
+/// or rebuilt drive DB leaves `/mutable` (and the marker) intact, so the
+/// seed must run again for an empty `clip_index`. Writes the marker only
+/// after both sources complete, so a fatal error leaves it absent for the
+/// next boot to retry. Sync by design — callers run it on the blocking
+/// pool.
 pub fn run_clip_index_backfill(
     store: &DriveStore,
     clip_dir: &Path,
@@ -463,7 +480,13 @@ pub fn run_clip_index_backfill(
     marker: &Path,
 ) -> Result<ClipIndexBackfillStats> {
     if marker.exists() {
-        return Ok(ClipIndexBackfillStats::default());
+        if store
+            .has_indexed_clips()
+            .context("clip index backfill: check marker/rows")?
+        {
+            return Ok(ClipIndexBackfillStats::default());
+        }
+        info!("clip index backfill: marker present but clip_index is empty; re-running seed");
     }
     // A missing tree on a real install means /mutable isn't ready (or the
     // wrong path was passed). Fail so the marker isn't written and the
@@ -499,10 +522,10 @@ pub fn run_clip_index_backfill(
 }
 
 /// Spawn the startup backfill. `marker` defaults to
-/// [`CLIP_INDEX_MARKER`]; the check is repeated inside
+/// [`CLIP_INDEX_MARKER`]; the same marker+rows check is repeated inside
 /// [`run_clip_index_backfill`]. Returns the task handle, or `None` when
-/// the marker already exists (nothing to do). Failures log and leave the
-/// marker unwritten so the next boot retries.
+/// the marker exists and `clip_index` already has rows. Failures log and
+/// leave the marker unwritten so the next boot retries.
 pub fn spawn_backfill(
     store: Arc<DriveStore>,
     clip_dir: PathBuf,
@@ -511,7 +534,13 @@ pub fn spawn_backfill(
 ) -> Option<tokio::task::JoinHandle<()>> {
     let marker = marker.unwrap_or_else(|| PathBuf::from(CLIP_INDEX_MARKER));
     if marker.exists() {
-        return None;
+        match store.has_indexed_clips() {
+            Ok(true) => return None,
+            Ok(false) => info!(
+                "clip index backfill: marker present but clip_index is empty; re-running seed"
+            ),
+            Err(e) => warn!("clip index backfill: cannot read clip_index ({e}); re-running seed"),
+        }
     }
     Some(tokio::spawn(async move {
         let result = tokio::task::spawn_blocking(move || {
@@ -886,6 +915,52 @@ mod tests {
         assert!(rows[0].rel.starts_with("SavedClips/"));
     }
 
+    #[test]
+    fn backfill_reruns_when_marker_present_but_index_is_empty() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let clip_dir = root.join("TeslaCam");
+        write(
+            &clip_dir.join("RecentClips/2026-12-03/2026-12-03_13-59-11-front.mp4"),
+            b"",
+        );
+        let marker = root.join(".clip-index-v1");
+        // Simulates a restored/rebuild drive DB with /mutable intact.
+        std::fs::write(&marker, b"v1\n").unwrap();
+        let store = DriveStore::open_memory().unwrap();
+
+        let stats =
+            run_clip_index_backfill(&store, &clip_dir, &root.join("absent-list"), &marker).unwrap();
+        assert_eq!(
+            stats.indexed, 1,
+            "empty index must re-run despite the marker"
+        );
+        assert_eq!(store.indexed_clips_between(0, i64::MAX).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn backfill_skips_when_marker_present_and_index_has_rows() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let clip_dir = root.join("TeslaCam");
+        write(
+            &clip_dir.join("RecentClips/2026-12-03/2026-12-03_13-59-11-front.mp4"),
+            b"",
+        );
+        let marker = root.join(".clip-index-v1");
+        std::fs::write(&marker, b"v1\n").unwrap();
+        let store = DriveStore::open_memory().unwrap();
+        store
+            .index_clip("RecentClips/2026-12-02/2026-12-02_10-00-00-front.mp4", None)
+            .unwrap();
+
+        let stats =
+            run_clip_index_backfill(&store, &clip_dir, &root.join("absent-list"), &marker).unwrap();
+        assert_eq!(stats, ClipIndexBackfillStats::default());
+        let rows = store.indexed_clips_between(0, i64::MAX).unwrap();
+        assert_eq!(rows.len(), 1, "existing rows mean the seed is already done");
+    }
+
     #[tokio::test]
     async fn spawn_backfill_short_circuits_on_marker() {
         let temp = tempfile::tempdir().unwrap();
@@ -898,14 +973,44 @@ mod tests {
         let marker = root.join(".clip-index-v1");
         std::fs::write(&marker, b"v1\n").unwrap();
         let store = Arc::new(DriveStore::open_memory().unwrap());
+        store
+            .index_clip("RecentClips/2026-12-02/2026-12-02_10-00-00-front.mp4", None)
+            .unwrap();
         let handle = spawn_backfill(
             store.clone(),
             clip_dir,
             root.join("absent-list"),
             Some(marker),
         );
-        assert!(handle.is_none(), "marker short-circuits before spawning");
-        assert_eq!(store.indexed_clips_between(0, i64::MAX).unwrap().len(), 0);
+        assert!(
+            handle.is_none(),
+            "marker + rows short-circuits before spawning"
+        );
+        assert_eq!(store.indexed_clips_between(0, i64::MAX).unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn spawn_backfill_reruns_when_marker_present_but_index_is_empty() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let clip_dir = root.join("TeslaCam");
+        write(
+            &clip_dir.join("RecentClips/2026-12-03/2026-12-03_13-59-11-front.mp4"),
+            b"",
+        );
+        let marker = root.join(".clip-index-v1");
+        std::fs::write(&marker, b"v1\n").unwrap();
+        let store = Arc::new(DriveStore::open_memory().unwrap());
+        spawn_backfill(
+            store.clone(),
+            clip_dir,
+            root.join("absent-list"),
+            Some(marker),
+        )
+        .expect("empty index => task spawned")
+        .await
+        .unwrap();
+        assert_eq!(store.indexed_clips_between(0, i64::MAX).unwrap().len(), 1);
     }
 
     #[tokio::test]
