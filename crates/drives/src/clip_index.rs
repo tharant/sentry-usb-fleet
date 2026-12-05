@@ -84,11 +84,13 @@ struct ParsedClip {
 /// Counts from one backfill attempt. `indexed` counts parseable camera
 /// files upserted (idempotent, so a re-run without the marker reports
 /// the same number); `skipped` counts lines/entries that were not
-/// parseable camera paths.
+/// parseable camera paths or were RecentClips event cross-link aliases;
+/// `errors` counts per-entry filesystem errors that were tolerated.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct ClipIndexBackfillStats {
     pub indexed: usize,
     pub skipped: usize,
+    pub errors: usize,
 }
 
 fn now_unix() -> i64 {
@@ -210,11 +212,30 @@ fn index_one(conn: &Connection, clip: &ParsedClip, size: Option<i64>, now: i64) 
         "INSERT INTO clip_index (rel, ts, category, dir, camera, size, indexed_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
          ON CONFLICT(rel) DO UPDATE SET
-             ts        = excluded.ts,
-             category  = excluded.category,
-             dir       = excluded.dir,
-             camera    = excluded.camera,
-             size      = COALESCE(excluded.size, clip_index.size)",
+             ts         = excluded.ts,
+             category   = excluded.category,
+             dir        = excluded.dir,
+             camera     = excluded.camera,
+             size       = COALESCE(excluded.size, clip_index.size),
+             indexed_at = excluded.indexed_at",
+    )?
+    .execute(params![
+        clip.rel,
+        clip.ts,
+        clip.category,
+        clip.dir,
+        clip.camera,
+        size,
+        now
+    ])?;
+    Ok(())
+}
+
+fn index_one_new(conn: &Connection, clip: &ParsedClip, size: Option<i64>, now: i64) -> Result<()> {
+    conn.prepare_cached(
+        "INSERT INTO clip_index (rel, ts, category, dir, camera, size, indexed_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+         ON CONFLICT(rel) DO NOTHING",
     )?
     .execute(params![
         clip.rel,
@@ -261,6 +282,28 @@ impl DriveStore {
         })
     }
 
+    /// Insert-only batch form for the per-pass disk sweep. Existing rows
+    /// are left untouched (no `indexed_at` churn on every processing
+    /// pass); only new paths are added. Unparseable paths are skipped.
+    pub fn index_new_clips(&self, items: &[(String, Option<i64>)]) -> Result<usize> {
+        let parsed: Vec<(ParsedClip, Option<i64>)> = items
+            .iter()
+            .filter_map(|(rel, size)| parse_clip_rel(rel).map(|clip| (clip, *size)))
+            .collect();
+        if parsed.is_empty() {
+            return Ok(0);
+        }
+        let now = now_unix();
+        self.with_locked_conn(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            for (clip, size) in &parsed {
+                index_one_new(&tx, clip, *size, now).context("index new clips batch")?;
+            }
+            tx.commit()?;
+            Ok(parsed.len())
+        })
+    }
+
     /// Every indexed clip whose filename timestamp lies in
     /// `[start_s, end_s]`, ordered by timestamp then path.
     pub fn indexed_clips_between(&self, start_s: i64, end_s: i64) -> Result<Vec<IndexedClip>> {
@@ -292,29 +335,70 @@ impl DriveStore {
 /// `(TeslaCam-root-relative path, size in bytes when known)`.
 type ClipRows = Vec<(String, Option<i64>)>;
 
-/// Recursively collect `*.mp4` paths under `dir`, relative to `root`.
-/// Only real directories are descended into (matching the processor's
-/// scan: following snapshot symlinks as directories would mount every
-/// snapshot). File symlinks are still collected; their size stays
-/// `None` because reading it would follow the link into a snapshot.
-fn collect_mp4(root: &Path, dir: &Path, out: &mut ClipRows) -> Result<()> {
+/// Recursively collect `*.mp4` paths under `root`. Only real directories
+/// are descended into (matching the processor's scan: following snapshot
+/// symlinks as directories would mount every snapshot). File symlinks
+/// are still collected; their size stays `None` because reading it would
+/// follow the link into a snapshot.
+///
+/// Per-entry filesystem errors are logged, counted in `stats.errors` and
+/// skipped so one bad directory cannot abort the whole seed. Only a
+/// failure to open the root is fatal.
+fn collect_mp4(root: &Path, stats: &mut ClipIndexBackfillStats) -> Result<ClipRows> {
     let entries =
-        std::fs::read_dir(dir).with_context(|| format!("walk: read_dir {}", dir.display()))?;
+        std::fs::read_dir(root).with_context(|| format!("walk: read_dir {}", root.display()))?;
+    let mut out = Vec::new();
+    walk_mp4(root, entries, &mut out, stats);
+    Ok(out)
+}
+
+fn walk_mp4(
+    root: &Path,
+    entries: std::fs::ReadDir,
+    out: &mut ClipRows,
+    stats: &mut ClipIndexBackfillStats,
+) {
     for entry in entries {
-        let entry = entry?;
-        let file_type = entry.file_type()?;
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) => {
+                warn!("clip index backfill: entry skipped: {e}");
+                stats.errors += 1;
+                continue;
+            }
+        };
+        let path = entry.path();
+        let file_type = match entry.file_type() {
+            Ok(file_type) => file_type,
+            Err(e) => {
+                warn!("clip index backfill: file_type {}: {e}", path.display());
+                stats.errors += 1;
+                continue;
+            }
+        };
         if file_type.is_dir() {
-            collect_mp4(root, &entry.path(), out)?;
+            match std::fs::read_dir(&path) {
+                Ok(children) => walk_mp4(root, children, out, stats),
+                Err(e) => {
+                    warn!("clip index backfill: read_dir {}: {e}", path.display());
+                    stats.errors += 1;
+                }
+            }
             continue;
         }
         if !entry.file_name().to_string_lossy().ends_with(".mp4") {
             continue;
         }
-        let path = entry.path();
         let Ok(rel) = path.strip_prefix(root) else {
             continue;
         };
         let rel = rel.to_string_lossy().replace('\\', "/");
+        // RecentClips playback aliases point back into event folders; the
+        // processor's recent scan excludes them, so the backfill does too.
+        if recent_shape(&rel) && crate::processor::is_event_crosslink(&path) {
+            stats.skipped += 1;
+            continue;
+        }
         let size = if file_type.is_file() {
             entry.metadata().ok().map(|m| m.len() as i64)
         } else {
@@ -322,7 +406,15 @@ fn collect_mp4(root: &Path, dir: &Path, out: &mut ClipRows) -> Result<()> {
         };
         out.push((rel, size));
     }
-    Ok(())
+}
+
+/// True when `rel` is a RecentClips-shaped path: a `RecentClips/` or
+/// `YYYY-MM-DD/` prefix, or a flat legacy file name.
+pub(crate) fn recent_shape(rel: &str) -> bool {
+    match rel.split_once('/') {
+        Some((first, _)) => first == "RecentClips" || is_date_dir(first),
+        None => true,
+    }
 }
 
 /// Rows per backfill transaction. Keeps the writer lock short so API and
@@ -384,8 +476,7 @@ pub fn run_clip_index_backfill(
     }
 
     let mut stats = ClipIndexBackfillStats::default();
-    let mut rows = Vec::new();
-    collect_mp4(clip_dir, clip_dir, &mut rows)?;
+    let rows = collect_mp4(clip_dir, &mut stats)?;
     let found = rows.len();
     let indexed = index_rows(store, &rows)?;
     stats.indexed += indexed;
@@ -395,6 +486,11 @@ pub fn run_clip_index_backfill(
         let (archive_rows, skipped) = read_archive_list(archive_list)?;
         stats.skipped += skipped;
         stats.indexed += index_rows(store, &archive_rows)?;
+    } else {
+        info!(
+            "clip index backfill: archive list {} absent, treating as empty",
+            archive_list.display()
+        );
     }
 
     std::fs::write(marker, b"v1\n")
@@ -402,28 +498,35 @@ pub fn run_clip_index_backfill(
     Ok(stats)
 }
 
-/// Spawn the startup backfill. The marker check is cheap and repeated
-/// inside [`run_clip_index_backfill`]; failures log and leave the marker
-/// unwritten so the next boot retries.
-pub fn spawn_backfill(store: Arc<DriveStore>, clip_dir: PathBuf, archive_list: PathBuf) {
-    let marker = PathBuf::from(CLIP_INDEX_MARKER);
+/// Spawn the startup backfill. `marker` defaults to
+/// [`CLIP_INDEX_MARKER`]; the check is repeated inside
+/// [`run_clip_index_backfill`]. Returns the task handle, or `None` when
+/// the marker already exists (nothing to do). Failures log and leave the
+/// marker unwritten so the next boot retries.
+pub fn spawn_backfill(
+    store: Arc<DriveStore>,
+    clip_dir: PathBuf,
+    archive_list: PathBuf,
+    marker: Option<PathBuf>,
+) -> Option<tokio::task::JoinHandle<()>> {
+    let marker = marker.unwrap_or_else(|| PathBuf::from(CLIP_INDEX_MARKER));
     if marker.exists() {
-        return;
+        return None;
     }
-    tokio::spawn(async move {
+    Some(tokio::spawn(async move {
         let result = tokio::task::spawn_blocking(move || {
             run_clip_index_backfill(&store, &clip_dir, &archive_list, &marker)
         })
         .await;
         match result {
             Ok(Ok(stats)) => info!(
-                "clip index backfill: {} clip(s) indexed, {} skipped",
-                stats.indexed, stats.skipped
+                "clip index backfill: {} clip(s) indexed, {} skipped, {} error(s)",
+                stats.indexed, stats.skipped, stats.errors
             ),
             Ok(Err(e)) => warn!("clip index backfill failed (will retry next boot): {e:#}"),
             Err(e) => warn!("clip index backfill task failed (will retry next boot): {e}"),
         }
-    });
+    }))
 }
 
 #[cfg(test)]
@@ -543,6 +646,48 @@ mod tests {
             .unwrap()
         });
         assert_eq!(size, 200);
+    }
+
+    #[test]
+    fn new_clip_batch_does_not_refresh_existing_rows() {
+        let store = DriveStore::open_memory().unwrap();
+        let rel = "RecentClips/2026-12-03/2026-12-03_13-59-11-front.mp4";
+        store.index_clip(rel, Some(1)).unwrap();
+        store.with_locked_conn(|conn| {
+            conn.execute("UPDATE clip_index SET indexed_at = 0", [])
+                .unwrap()
+        });
+        store.index_new_clips(&[(rel.to_string(), None)]).unwrap();
+        let at: i64 = store.with_read_conn(|conn| {
+            conn.query_row(
+                "SELECT indexed_at FROM clip_index WHERE rel = ?1",
+                params![rel],
+                |row| row.get(0),
+            )
+            .unwrap()
+        });
+        assert_eq!(at, 0, "pass sweep must not rewrite existing rows");
+    }
+
+    #[test]
+    fn upsert_refreshes_indexed_at() {
+        let store = DriveStore::open_memory().unwrap();
+        let rel = "RecentClips/2026-12-03/2026-12-03_13-59-11-front.mp4";
+        store.index_clip(rel, Some(1)).unwrap();
+        store.with_locked_conn(|conn| {
+            conn.execute("UPDATE clip_index SET indexed_at = 0", [])
+                .unwrap()
+        });
+        store.index_clip(rel, Some(1)).unwrap();
+        let at: i64 = store.with_read_conn(|conn| {
+            conn.query_row(
+                "SELECT indexed_at FROM clip_index WHERE rel = ?1",
+                params![rel],
+                |row| row.get(0),
+            )
+            .unwrap()
+        });
+        assert!(at > 0, "re-upsert must refresh indexed_at");
     }
 
     #[test]
@@ -681,14 +826,109 @@ mod tests {
         let root = temp.path();
         let marker = root.join(".clip-index-v1");
         let store = DriveStore::open_memory().unwrap();
-        let err = run_clip_index_backfill(
-            &store,
-            &root.join("missing"),
-            &root.join("missing-list"),
-            &marker,
-        )
-        .unwrap_err();
+        let missing = root.join("missing");
+        let err = run_clip_index_backfill(&store, &missing, &root.join("missing-list"), &marker)
+            .unwrap_err();
         assert!(err.to_string().contains("does not exist"));
         assert!(!marker.exists());
+
+        // The tree appears on a later boot: the seed then succeeds.
+        write(
+            &missing.join("RecentClips/2026-12-03/2026-12-03_13-59-11-front.mp4"),
+            b"",
+        );
+        let stats =
+            run_clip_index_backfill(&store, &missing, &root.join("missing-list"), &marker).unwrap();
+        assert_eq!(stats.indexed, 1);
+        assert!(marker.exists());
+    }
+
+    #[test]
+    fn backfill_without_archive_list_indexes_the_tree() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let clip_dir = root.join("TeslaCam");
+        write(
+            &clip_dir.join("RecentClips/2026-12-03/2026-12-03_13-59-11-front.mp4"),
+            b"",
+        );
+        let marker = root.join(".clip-index-v1");
+        let store = DriveStore::open_memory().unwrap();
+        let stats =
+            run_clip_index_backfill(&store, &clip_dir, &root.join("absent-list"), &marker).unwrap();
+        assert_eq!(stats.indexed, 1);
+        assert_eq!(stats.skipped, 0);
+        assert!(marker.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn backfill_skips_recent_event_crosslinks() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let clip_dir = root.join("TeslaCam");
+        let event = clip_dir.join("SavedClips/ev/2026-07-15_04-50-00-front.mp4");
+        write(&event, b"");
+        let recent = clip_dir.join("RecentClips/2026-07-15/2026-07-15_04-50-00-front.mp4");
+        std::fs::create_dir_all(recent.parent().unwrap()).unwrap();
+        symlink(&event, &recent).unwrap();
+
+        let marker = root.join(".clip-index-v1");
+        let store = DriveStore::open_memory().unwrap();
+        let stats =
+            run_clip_index_backfill(&store, &clip_dir, &root.join("absent-list"), &marker).unwrap();
+        assert_eq!(stats.indexed, 1, "only the event-folder row is indexed");
+        assert_eq!(stats.skipped, 1, "the RecentClips alias is skipped");
+        let rows = store.indexed_clips_between(0, i64::MAX).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].rel.starts_with("SavedClips/"));
+    }
+
+    #[tokio::test]
+    async fn spawn_backfill_short_circuits_on_marker() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let clip_dir = root.join("TeslaCam");
+        write(
+            &clip_dir.join("RecentClips/2026-12-03/2026-12-03_13-59-11-front.mp4"),
+            b"",
+        );
+        let marker = root.join(".clip-index-v1");
+        std::fs::write(&marker, b"v1\n").unwrap();
+        let store = Arc::new(DriveStore::open_memory().unwrap());
+        let handle = spawn_backfill(
+            store.clone(),
+            clip_dir,
+            root.join("absent-list"),
+            Some(marker),
+        );
+        assert!(handle.is_none(), "marker short-circuits before spawning");
+        assert_eq!(store.indexed_clips_between(0, i64::MAX).unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn spawn_backfill_runs_with_a_custom_marker() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let clip_dir = root.join("TeslaCam");
+        write(
+            &clip_dir.join("RecentClips/2026-12-03/2026-12-03_13-59-11-front.mp4"),
+            b"",
+        );
+        let marker = root.join(".clip-index-v1");
+        let store = Arc::new(DriveStore::open_memory().unwrap());
+        spawn_backfill(
+            store.clone(),
+            clip_dir,
+            root.join("absent-list"),
+            Some(marker.clone()),
+        )
+        .expect("no marker => task spawned")
+        .await
+        .unwrap();
+        assert_eq!(store.indexed_clips_between(0, i64::MAX).unwrap().len(), 1);
+        assert!(marker.exists());
     }
 }

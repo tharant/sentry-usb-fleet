@@ -143,20 +143,84 @@ fn index_clip_group(store: &DriveStore, file: &str, full_path: &str) {
         std::fs::metadata(full_path).ok().map(|m| m.len() as i64),
     )];
     if let Some(parent) = std::path::Path::new(full_path).parent() {
-        if let Ok(entries) = std::fs::read_dir(parent) {
-            for entry in entries.flatten() {
-                let Some(sibling) = entry.file_name().to_str().map(str::to_owned) else {
-                    continue;
-                };
-                if sibling == name || !sibling.starts_with(stamp) || !sibling.ends_with(".mp4") {
-                    continue;
+        match std::fs::read_dir(parent) {
+            Ok(entries) => {
+                for entry in entries.flatten() {
+                    let Some(sibling) = entry.file_name().to_str().map(str::to_owned) else {
+                        continue;
+                    };
+                    if sibling == name || !sibling.starts_with(stamp) || !sibling.ends_with(".mp4") {
+                        continue;
+                    }
+                    let sibling_rel = format!("{parent_rel}/{sibling}");
+                    if crate::clip_index::recent_shape(&sibling_rel)
+                        && is_event_crosslink(&entry.path())
+                    {
+                        continue;
+                    }
+                    items.push((sibling_rel, None));
                 }
-                items.push((format!("{parent_rel}/{sibling}"), None));
             }
+            Err(e) => warn!("clip index: read_dir {}: {}", parent.display(), e),
         }
     }
     if let Err(e) = store.index_clips(&items) {
         warn!("clip index: {}: {}", file, e);
+    }
+}
+
+/// Index every camera file the pass found on disk, regardless of whether
+/// it becomes a route. `files`/`event_files` only hold `-front.mp4`, so
+/// expand each parent directory once; that covers parked event clips
+/// which never enter `process_one_clip` (not a gap-fill candidate) and
+/// their non-front cameras. Idempotent.
+fn index_scanned_clips(
+    store: &DriveStore,
+    clip_dir: &str,
+    files: &[String],
+    event_files: &[String],
+) {
+    let mut seen = std::collections::HashSet::new();
+    let mut dirs = std::collections::BTreeSet::new();
+    let mut rows: Vec<(String, Option<i64>)> = Vec::new();
+    for rel in files.iter().chain(event_files.iter()) {
+        let rel = rel.replace('\\', "/");
+        if seen.insert(rel.clone()) {
+            rows.push((rel.clone(), None));
+        }
+        if let Some((parent, _)) = rel.rsplit_once('/') {
+            dirs.insert(parent.to_string());
+        }
+    }
+    for parent in dirs {
+        let dir = std::path::Path::new(clip_dir).join(&parent);
+        match std::fs::read_dir(&dir) {
+            Ok(entries) => {
+                for entry in entries.flatten() {
+                    let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                        continue;
+                    };
+                    if !name.ends_with(".mp4") {
+                        continue;
+                    }
+                    let rel = format!("{parent}/{name}");
+                    if crate::clip_index::recent_shape(&rel) && is_event_crosslink(&entry.path()) {
+                        continue;
+                    }
+                    if seen.insert(rel.clone()) {
+                        rows.push((rel, None));
+                    }
+                }
+            }
+            Err(e) => warn!("clip index: read_dir {}: {}", dir.display(), e),
+        }
+    }
+    // Bounded transactions so the writer lock stays short during a pass.
+    for chunk in rows.chunks(500) {
+        if let Err(e) = store.index_new_clips(chunk) {
+            warn!("clip index: pass bulk index failed: {}", e);
+            break;
+        }
     }
 }
 
@@ -647,6 +711,13 @@ impl Processor {
         // query, and its timestamps seed the anchor window below.
         let event_files = self.scan_event_files()?;
         if self.stop_if_cancelled().await { return Ok(()); }
+
+        // Index everything this pass can see before the processed/gap-fill
+        // filters. `process_one_clip`'s hook only covers clips that make it
+        // into the extraction loop; a parked event clip that is not a
+        // gap-fill candidate would otherwise never be indexed after the
+        // one-time backfill.
+        index_scanned_clips(&self.store, &self.clip_dir, &files, &event_files);
 
         // Membership for exactly the paths on disk this pass — chunked
         // indexed lookups, not the whole lifetime history into a HashSet.
@@ -1178,7 +1249,7 @@ impl Drop for LowIoPriority {
     }
 }
 
-fn is_event_crosslink(path: &std::path::Path) -> bool {
+pub(crate) fn is_event_crosslink(path: &std::path::Path) -> bool {
     let Ok(target) = std::fs::read_link(path) else {
         return false;
     };
@@ -1460,6 +1531,43 @@ mod tests {
         expected.sort();
         assert_eq!(cameras, expected);
         assert!(rows.iter().all(|r| r.category == "SentryClips" && r.dir == "2026-07-15_04-59-30"));
+    }
+
+    /// A parked event clip that is not a gap-fill candidate never reaches
+    /// `process_one_clip`, so the pass-level bulk index is what keeps it
+    /// (and its non-front cameras) available for padding.
+    #[tokio::test]
+    async fn pass_indexes_parked_event_clip_without_processing_it() {
+        let root = tempfile::TempDir::new().unwrap();
+        let clip_dir = root.path().join("TeslaCam");
+        let event_dir = clip_dir.join("SentryClips/2026-07-15_04-59-30");
+        std::fs::create_dir_all(&event_dir).unwrap();
+        let stamp = "2026-07-15_04-50-00";
+        for camera in crate::clip_index::CAMERAS {
+            std::fs::write(
+                event_dir.join(format!("{stamp}-{camera}.mp4")),
+                b"not a real mp4",
+            )
+            .unwrap();
+        }
+        let store = Arc::new(crate::db::DriveStore::open_memory().unwrap());
+        let processor = Processor::with_clip_dir_for_test(
+            store.clone(),
+            clip_dir.to_string_lossy().to_string(),
+        );
+
+        processor.process_new().await.unwrap();
+
+        // No RecentClips anchor => the event clip is not a gap-fill
+        // candidate and is never extracted/marked processed.
+        assert!(
+            !store
+                .is_processed(&format!("SentryClips/2026-07-15_04-59-30/{stamp}-front.mp4"))
+                .unwrap()
+        );
+        let rows = store.indexed_clips_between(0, i64::MAX).unwrap();
+        assert_eq!(rows.len(), 6, "all cameras indexed by the pass bulk scan");
+        assert!(rows.iter().all(|r| r.category == "SentryClips"));
     }
 
     // -- archive-unmount race regression (2026-08-26 field incident) -------

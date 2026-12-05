@@ -355,6 +355,7 @@ async fn main() {
         store.clone(),
         std::path::PathBuf::from(sentryusb_drives::processor::Processor::DEFAULT_CLIP_DIR),
         std::path::PathBuf::from(sentryusb_drives::clip_index::ARCHIVE_LIST),
+        None,
     );
 
     let drive_state = sentryusb_api::drives_handler::DriveState {
