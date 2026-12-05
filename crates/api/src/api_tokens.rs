@@ -102,8 +102,10 @@ impl TokenStore {
         }
     }
 
-    /// Load the store at `path`. A missing or unreadable file is an empty
-    /// store; nothing is written until the first token is created.
+    /// Load the store at `path`. A missing file is an empty store; nothing is
+    /// written until the first token is created. An unreadable or malformed
+    /// file also loads empty, but the store refuses to create tokens (500)
+    /// until that file is fixed or removed, so it is never silently replaced.
     pub fn open(path: impl Into<PathBuf>) -> Self {
         let path = path.into();
         let loaded = match std::fs::read_to_string(&path) {
@@ -218,7 +220,8 @@ impl TokenStore {
     }
 
     /// True when `token` hashes to a stored token. Records the use in memory
-    /// and writes it out at most once an hour per token.
+    /// and writes it out at most once an hour per token, even when the write
+    /// fails.
     pub fn verify(&self, token: &str, now: i64) -> bool {
         if !is_well_formed(token) {
             return false;
@@ -247,7 +250,12 @@ impl TokenStore {
                 Ok(()) => {
                     state.persisted_last_used.insert(id, Some(now));
                 }
-                Err(e) => warn!("[auth] could not record API token use: {}", e),
+                Err(e) => {
+                    // Record the attempt too, so a broken file is retried at
+                    // most hourly rather than on every request.
+                    state.persisted_last_used.insert(id, Some(now));
+                    warn!("[auth] could not record API token use: {}", e);
+                }
             }
         }
         true
@@ -310,7 +318,9 @@ pub(crate) fn is_well_formed(token: &str) -> bool {
 /// Whether a request authenticated only by an API token may reach `path`.
 ///
 /// Least privilege, since tokens cross the LAN over plain HTTP: tokens can
-/// read status and trigger actions, never change settings. Allowed:
+/// read status and trigger actions (including the Away Mode auto/manual and
+/// Travel Mode toggles), but cannot change the rest of the configuration.
+/// Allowed:
 ///
 /// - `GET /api/status`
 /// - lock chimes: `GET list`, `GET ble-shift-state`, `POST activate/{f}`,
@@ -617,6 +627,35 @@ mod tests {
 
         assert!(store.verify(&created.token, NOW + 10 + 3600));
         assert_eq!(on_disk(), Some(NOW + 10 + 3600));
+    }
+
+    #[test]
+    fn failing_last_used_write_is_retried_at_most_hourly() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, path) = store_in(&dir);
+        let created = store.create("x", NOW).unwrap();
+
+        // Make the write fail: the target path is now a directory, so the
+        // atomic rename cannot land. (Works even when the tests run as root.)
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(
+            store.verify(&created.token, NOW + 10),
+            "verification still succeeds"
+        );
+
+        // Clear the obstruction: a write is possible again, but the failed
+        // attempt must hold it off for the rest of the hour.
+        std::fs::remove_dir(&path).unwrap();
+        assert!(store.verify(&created.token, NOW + 20));
+        assert!(!path.exists(), "a failed write must not be retried at once");
+
+        assert!(store.verify(&created.token, NOW + 10 + 3600));
+        assert!(path.exists(), "the next hourly attempt writes the file");
+        assert_eq!(
+            TokenStore::open(&path).list()[0].last_used_at,
+            Some(NOW + 10 + 3600)
+        );
     }
 
     #[test]
