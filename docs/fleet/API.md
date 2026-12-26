@@ -169,7 +169,7 @@ Camera states: `local | archived | archived_pending | unarchived | unstreamable(
 | GET | `/v1/notifications?state=open|all&cursor=` | Condition/dedupe notifications |
 | POST | `/v1/notifications/{id}/read` / `dismiss` / `resolve` | State changes |
 | GET/PUT | `/v1/notifications/preferences` | Per-user/Pi/event prefs, quiet hours |
-| POST/GET/DELETE | `/v1/push/devices` `/v1/push/devices/{id}` | Register/list/remove APNs/FCM/UnifiedPush/WebPush endpoints |
+| POST/GET/DELETE | `/v1/push/devices` `/v1/push/devices/{id}` | Register/list/remove direct APNs / UnifiedPush-ntfy / Web Push (VAPID) endpoints |
 | POST | `/v1/push/test` | Send test notification |
 | GET | `/v1/push/deliveries?cursor=` | Delivery log/retry state |
 | GET | `/v1/audit?actor=&kind=&pi_id=&from=&to=&cursor=` | Append-only audit search |

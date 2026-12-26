@@ -72,7 +72,7 @@ Full report: `research/sentry-manager.md`.
 - **What it is:** `Sentry-Six/Sentry-Manager` (fork of `skittles-fivem/Sentry-Manager`), very active two-month-old Rust/axum single-container app (~168k LOC `lean/`), SQLite `manager.db`, 203 unversioned API routes, 1,564 tests, vanilla JS UI + Sentry Studio renderer, 2 GitHub stars, issues disabled.
 - **What it does well:** NAS archive consumer for one household; multiple vehicles on SMB3 shares/folders; archive scanner/catalog; synced six-camera archived viewer with SEI telemetry (H.264/HEVC/AV1), `drive-data.json` support, map, scrub previews, thumbnails, Range media, recycle bin/policies; accounts + TOTP 2FA + CSRF/CSP/HTTPS; health checks/alerts; Home Assistant MQTT; read-only Sentry USB tab reading `.sentryusb/{device-status,archive-status}.json`; strong CAN Bridge device upload/auth protocol (per-device bearer, first-use binding, pinned TLS, resumable SHA-256 chunks, signed audit chain).
 - **What it lacks for our fleet:** any Pi identity/enrollment/heartbeat/revocation/reachability, OTA/config control, phone/browser push, OIDC/Tailscale identity, scoped API tokens for apps, audit DB, S3/object-store archive, per-`pi_id` namespace, tailnet discovery, HLS/continuous media. It never talks to a Pi; archive is SMB3/folder-only and refuses duplicate/nested shares.
-- **License:** current `lean/` Rust and `web/` are PolyForm Noncommercial 1.0.0 with `Required Notice: Copyright 2025-2026 Jhoan Romero` (despite `lean/Cargo.toml` saying MIT). Only code up to commit `0688e30` (2026-11-13) and `src/` (Sentry Studio) are MIT. Our fork is also PolyForm NC, so noncommercial reuse is possible with notices, but a future commercial/relicensed component must not copy current PolyForm code.
+- **License:** current `lean/` Rust and `web/` are PolyForm Noncommercial 1.0.0 with `Required Notice: Copyright 2025-2026 Jhoan Romero` (despite `lean/Cargo.toml` saying MIT). Only code up to commit `0688e30` (2026-11-13) and `src/` (Sentry Studio) are MIT. Our fork is also PolyForm NC, so noncommercial reuse is possible with notices, but **our confirmed stance is private-use-only for now: copy no Sentry-Manager code/assets at all (even MIT files); reimplement from contracts/descriptions clean-room** so the eventual FOSS license stays open.
 
 **Decision:** Do **not** fork Sentry-Manager as the fleet web app base. Use it as reference prior art and a donor of proven patterns/protocols, and reimplement in our own stack:
 
@@ -82,11 +82,11 @@ Full report: `research/sentry-manager.md`.
 4. Sentry USB share-file contract (`.sentryusb/device-status.json`, `archive-status.json`, `car-files.tsv`) and coexistence rules (never delete `drive-data.json`/`.sentryusb`, derivatives outside originals, checksum manifest if rewriting).
 5. CAN Bridge-style Pi→fleet channel (one-time code enrollment, per-Pi token hashed at rest, signed manifests with TOFU key pin, resumable chunks, rate limits, tombstones).
 6. Account/security UX (scrypt, `__Host-` cookie, CSRF/Origin, re-confirm, TOTP/recovery, bans, proxy/tailnet range logic, CSP) plus our additions (OIDC/Tailscale identity, scoped tokens, per-Pi roles, audit DB).
-7. Notifications condition/dedupe/hysteresis model, extended with APNs/FCM/UnifiedPush/WebPush.
+7. Notifications condition/dedupe/hysteresis model, extended with self-hosted push (Android UnifiedPush/ntfy, iOS direct APNs from our service, Web Push VAPID).
 8. Viewer/UX behavior as the quality bar (synced six cameras, lead clock/drift correction, telemetry overlay, day/drive lists, scrub previews, Sentry USB status line, watch-only/roles, 24 h clock, mobile frame stepping).
 9. Deployment checklist for if the service mounts NFS/SMB (unprivileged app, caps dropped, no-new-privileges, PUID/PGID, TLS/proxy modes). Prefer writing our own Dockerfile/compose; current HEAD files are PolyForm.
 
-Do not take its 203-route legacy API/frozen contract, converter/encoder/CAN-DBC/UI-pack subsystems, SMB-only archive model, cookie-only user auth, or any current PolyForm code into a potentially commercial component.
+Do not take any code/assets from it (confirmed private-use clean-room stance): no legacy 203-route API/frozen contract, converter/encoder/CAN-DBC/UI-pack subsystems, SMB-only archive model, cookie-only user auth, or copied files from either the current PolyForm tree or the older MIT snapshot.
 
 ## 5. Target architecture
 
@@ -96,7 +96,7 @@ Do not take its 203-route legacy API/frozen contract, converter/encoder/CAN-DBC/
   iOS app (SwiftUI) ───┐                                                               │
   Android (Compose) ───┼── HTTPS ──►  Fleet service (Rust axum + SQLite + OpenAPI 3.1)   │
   Fleet web app (React)┘                 │       │          │          │                  │
-                                          │       │          │          └─ push (APNs / FCM / UnifiedPush / WebPush)
+                                          │       │          │          └─ push (direct APNs / UnifiedPush-ntfy / Web Push VAPID)
                                           │       │          └─ workers: telemetry, thumbnails, HLS/continuous, indexer
                                           ▼       ▼
                              Central archive (S3/Garage or mounted NFS/SMB/rsync target)
@@ -139,7 +139,7 @@ Module layout:
   - OTA coordinator: release/channel/cohort/rollout records; verifies per-Pi update status/version/boot_id; safety windows (parked/Sentry off/archive reachable); supports uploaded fork builds via Pi `update-file`; signed release manifest/checksums (new Pi verification); rollback/audit.
   - Config management: schema/registry of editable keys (type, validation, default, restart vs live, secret), per-key read/write or ETag-protected whole-map save, redaction of secrets, profiles/templates, diff/review/apply (using Pi setup run semantics), backup awareness.
 - **Auth/identity**: local accounts (scrypt/argon2, sessions with `__Host-` cookies, CSRF/Origin checks, TOTP/recovery, rate limiting) + scoped bearer tokens for web/native clients; optional OIDC/Tailscale identity; roles (owner/admin, viewer, driver/vehicle-scoped viewer); per-Pi edge credentials; audit log table + API/UI for all mutations, media views/exports, pairing/token events.
-- **Notifications/push**: notification condition store with dedupe (`dedupe_key` unique over open rows), resolve/read/dismiss, hysteresis (e.g. storage low 10% warn/5% critical/clear 11%), per-user/Pi/event preferences, quiet hours, retry/backoff delivery log. Providers: APNs (p8 token, mutable-content, Live Activities), FCM and/or UnifiedPush/ntfy self-hosted (document Google dependency), WebPush VAPID for the web app, optional webhook/ntfy/Pi-relay compatibility. Minimal payload summaries (no footage/locations).
+- **Notifications/push**: notification condition store with dedupe (`dedupe_key` unique over open rows), resolve/read/dismiss, hysteresis (e.g. storage low 10% warn/5% critical/clear 11%), per-user/Pi/event preferences, quiet hours, retry/backoff delivery log. Providers: direct APNs from our service (p8 token, mutable-content, Live Activities), UnifiedPush/self-hosted ntfy for Android (no FCM/Google dependency), Web Push VAPID for the web app, and ntfy/webhook compatibility with the Pi's existing providers. Minimal payload summaries (no footage/locations).
 - **Operations**: SQLite WAL + nightly backup; Prometheus-style metrics; structured logs with request IDs; redacted diagnostics; migration/upgrade path; Docker/systemd deployment; config validation; health endpoint for the service and archive.
 
 ### 5.3 Pi-side changes (fork)
@@ -291,14 +291,18 @@ Each phase is independently useful and ends with tests and a demoable artifact.
 - Native transport: HTTPS preferred; ATS exceptions only for tailnet `.ts.net`/100.64.0.0/10 if cleartext fallback used; Android `network_security_config` allowlist; Keychain/Keystore storage; biometric app lock optional; no secrets in logs/crash reports.
 - Privacy: no third-party map tiles/analytics by default; self-hosted tiles/PMTiles; minimal push payloads; retention/delete policies for clips/sidecars/telemetry/audit; opt-in push providers; Sentry Connect/Sentry Cloud compatibility optional only.
 
-## 10. Open questions for Jacob
+## 10. Confirmed decisions and remaining proposals
 
-See [DECISIONS.md](DECISIONS.md) for the full list. Key ones:
-1. First archive backend for the service: S3/Garage presign first, filesystem NFS/SMB mount first, or both simultaneously?
-2. Where will the fleet service run (homelab VM/CT/Docker host) and what hostname/TLS (Tailscale cert vs reverse proxy)?
-3. User auth: local accounts + TOTP first, or OIDC/Tailscale identity from day one?
-4. License/business intent for the fleet service and apps (PolyForm NC fork compatibility vs permissive/possible commercial) — affects any Sentry-Manager reuse.
-5. Should Pi-side fleet changes stay in this fork, or be split into upstream PRs where reasonable?
-6. Push strategy on Android: FCM (Google dependency) vs self-hosted UnifiedPush/ntfy, and iOS distribution (TestFlight/App Store).
-7. Self-hosted map tile stack (Protomaps/PMTiles on homelab) and archive retention/verification ownership.
-8. Mobile repo organization: separate iOS/Android repos vs monorepo with service/web/OpenAPI.
+Confirmed by Jacob on 2026-12-26 (details in [DECISIONS.md](DECISIONS.md)):
+1. **Archive backends:** both S3-compatible (Garage/MinIO presign) and filesystem (mounted NFS/SMB/rsync Range proxy/HLS) from Phase 1.
+2. **Service host:** `fleet.lab.tharant.net` (HTTPS via homelab reverse proxy and/or Tailscale cert).
+3. **User auth:** local accounts + TOTP + roles/scoped tokens first; OIDC/Tailscale identity optional later.
+4. **Licensing:** private-use-only for now; safe/considerate clean-room reimplementation — do not copy Sentry-Manager code/assets; keep third-party deps permissive and tracked; decide public FOSS license later.
+5. **Push:** self-hosted — Android UnifiedPush/ntfy (no FCM), iOS direct APNs from our service (own p8 key), Web Push VAPID from our service; Pi ntfy/webhook providers integrate.
+
+Proposed defaults (change if desired):
+6. Keep Pi fleet/Tailscale changes in this fork for now; port existing branch work here; upstream only when licensing/stance are clear.
+7. Self-hosted Protomaps/PMTiles map tiles on the homelab; custom style URL in apps; offline region caching for pinned drives.
+8. Read-only archive catalog/verification first; explicit retention/deletion actions later.
+9. Phase 1 = fleet status + archived viewing + basic enrollment/heartbeat; car controls/full OTA/config in Phase 3.
+10. New private repo for fleet service + web + OpenAPI; separate native repos or mobile monorepo later.

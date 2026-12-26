@@ -21,7 +21,7 @@ Scope: native apps for iPhone/iPad (SwiftUI) and Android phones/tablets (Kotlin 
 ### Minimum OS targets
 
 - iOS 18+ / iPadOS 18+ (SwiftUI, Observation, Swift concurrency, ActivityKit, MapLibre Native, Swift OpenAPI Generator); iPhone + iPad adaptive layouts, landscape.
-- Android 12+ (API 31+) / minSdk 26 where reasonable, target latest; Material 3 + Compose, Media3 ExoPlayer, WorkManager, MapLibre Native Android, UnifiedPush/FCM abstraction.
+- Android 12+ (API 31+) / minSdk 26 where reasonable, target latest; Material 3 + Compose, Media3 ExoPlayer, WorkManager, MapLibre Native Android, UnifiedPush/self-hosted ntfy (no FCM).
 
 ## 2. App information architecture
 
@@ -80,9 +80,9 @@ The service returns `DriveMedia` with renditions + clip fallbacks:
 
 ## 5. Push notifications and live activities
 
-- Service owns push fan-out; app registers device token (APNs on iOS, FCM or UnifiedPush distributor endpoint on Android; abstract provider interface) with `/v1/push/devices`, per-user/Pi/event preferences stored server-side and cached locally.
+- Service owns push fan-out and is self-hosted: app registers its endpoint (APNs device token on iOS for direct APNs from our service; UnifiedPush distributor endpoint/ntfy topic on Android; Web Push subscription on web) with `/v1/push/devices`, per-user/Pi/event preferences stored server-side and cached locally.
 - **iOS:** APNs token-based (p8 on service), Notification Service Extension for mutable-content (e.g. thumbnail preview if opted in), categories with actions (“Open drive”, “Acknowledge”, “Snooze”), ActivityKit Live Activity for archive/OTA progress and “archive ready” with Dynamic Island/compact presentation; update via ActivityKit push tokens; respect quiet hours/focus.
-- **Android:** notification channels (alerts, archive, updates, fleet), FCM if allowed; otherwise/optionally UnifiedPush/ntfy self-hosted (document tradeoff and provider abstraction); `WorkManager` for retries/background sync; optional foreground progress notification for downloads.
+- **Android:** notification channels (alerts, archive, updates, fleet), UnifiedPush via self-hosted ntfy distributor (no Google FCM dependency); `WorkManager` for retries/background sync; optional foreground progress notification for downloads.
 - **In-app notification center** with open/resolved/dismissed states mirrors service condition store; dedupe with push so the same alert does not re-alert.
 
 ## 6. Maps and tiles
@@ -121,7 +121,7 @@ app/
   data/ (api generated/ktor, repositories, paging, sync, Room DB, DataStore, media cache)
   playback/ (Media3 ExoPlayer engine, clock, drift, HLS/MP4 source, telemetry)
   map/ (MapLibre Native)
-  push/ (FCM/UnifiedPush abstraction, WorkManager)
+  push/ (UnifiedPush/ntfy, WorkManager)
   security/ (Encrypted storage/Keystore)
 ```
 - Compose Material 3, Navigation Compose, Paging 3, Room, WorkManager, Media3, Coil for images, kotlinx.serialization/Ktor or Retrofit+OkHttp, Hilt/Koin DI (keep simple), MapLibre Native Android, CameraX/ML Kit or ZXing for QR optional.
