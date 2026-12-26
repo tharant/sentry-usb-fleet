@@ -514,10 +514,25 @@ pub async fn require_login(
     req: Request,
     next: Next,
 ) -> Response {
-    if !auth.auth_required() || is_loopback(&req) || has_valid_session(&auth, &req) {
+    if !auth.auth_required()
+        || is_loopback(&req)
+        || has_valid_session(&auth, &req)
+        || has_valid_bearer_for_media(&auth, &req)
+    {
         return next.run(req).await;
     }
     unauthorized()
+}
+
+/// Media mounts (`/TeslaCam`, `/fs`) accept the same read-only bearer
+/// tokens as the read-only API allowlist, so companion apps can stream
+/// clips without a browser session cookie.
+fn has_valid_bearer_for_media(auth: &AuthState, req: &Request) -> bool {
+    let Bearer::Token(token) = bearer_from_headers(req.headers()) else {
+        return false;
+    };
+    auth.tokens().verify(token, chrono::Utc::now().timestamp())
+        && crate::api_tokens::bearer_may_use(req.method(), req.uri().path())
 }
 
 /// Puts everything `router` serves, its fallback included, behind

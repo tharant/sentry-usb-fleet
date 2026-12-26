@@ -362,8 +362,54 @@ pub(crate) fn bearer_may_use(method: &Method, path: &str) -> bool {
             _ => post && (named("activate/") || named("activate-ass/")),
         };
     }
+    // Read-only fleet/media routes: a companion app or service can inspect a
+    // Pi and watch its drives/clips without the web login cookie. Tokens
+    // never reach settings, system control, files, terminal, or updates.
+    if get {
+        if path.starts_with("/TeslaCam/") || path.starts_with("/fs/") {
+            return true;
+        }
+        if matches!(
+            path,
+            "/api/status"
+                | "/api/dashboard-snapshot"
+                | "/api/status/storage"
+                | "/api/profile"
+                | "/api/system/version"
+                | "/api/drives"
+                | "/api/drives/routes"
+                | "/api/drives/clip-ids"
+                | "/api/drives/tags"
+                | "/api/drives/status"
+                | "/api/drives/stats"
+                | "/api/drives/fsd-analytics"
+                | "/api/drives/safety-analytics"
+                | "/api/drives/migration-status"
+                | "/api/clips"
+                | "/api/clips/telemetry"
+                | "/api/clips/freshness"
+                | "/api/telemetry/tire-history"
+                | "/api/charging"
+                | "/api/charging/current"
+                | "/api/charging/tags"
+                | "/api/charging/home-sessions"
+        ) {
+            return true;
+        }
+        if let Some(rest) = path.strip_prefix("/api/drives/") {
+            let parts: Vec<&str> = rest.split('/').collect();
+            return match parts.as_slice() {
+                [id] if !id.is_empty() => true,
+                [id, "media" | "battery-series" | "temperature-series"] if !id.is_empty() => true,
+                _ => false,
+            };
+        }
+        if let Some(rest) = path.strip_prefix("/api/charging/") {
+            return !rest.is_empty() && !rest.contains('/');
+        }
+    }
     match path {
-        "/api/status" | "/api/away-mode/status" | "/api/travel-mode/status" => get,
+        "/api/away-mode/status" | "/api/travel-mode/status" => get,
         "/api/away-mode/enable"
         | "/api/away-mode/disable"
         | "/api/away-mode/mode"
@@ -696,11 +742,23 @@ mod tests {
     }
 
     #[test]
-    fn allowlist_covers_chimes_status_away_and_travel_only() {
+    fn allowlist_covers_read_only_fleet_media_chimes_and_actions() {
         let get = Method::GET;
         let post = Method::POST;
         for (method, path) in [
             (&get, "/api/status"),
+            (&get, "/api/system/version"),
+            (&get, "/api/drives"),
+            (&get, "/api/drives/0"),
+            (&get, "/api/drives/2025-01-15T12:30:45.000"),
+            (&get, "/api/drives/0/media"),
+            (&get, "/api/drives/0/battery-series"),
+            (&get, "/api/clips"),
+            (&get, "/api/clips/telemetry"),
+            (&get, "/api/charging"),
+            (&get, "/api/charging/0"),
+            (&get, "/TeslaCam/SavedClips/event/front.mp4"),
+            (&get, "/fs/Music/song.mp3"),
             (&get, "/api/lockchime/list"),
             (&get, "/api/lockchime/ble-shift-state"),
             (&post, "/api/lockchime/activate/Darth%20Vader.wav"),
@@ -755,6 +813,13 @@ mod tests {
             (&post, "/api/lockchime/./upload"),
             (&get, "/api/travel-modes"),
             (&get, "/api/away-modex"),
+            (&post, "/api/drives/0/media"),
+            (&get, "/api/drives/0/media/extra"),
+            (&get, "/api/drives/data/download"),
+            (&get, "/api/setup/config"),
+            (&get, "/api/config"),
+            (&get, "/api/files/download"),
+            (&get, "/TeslaCam"),
         ] {
             assert!(
                 !bearer_may_use(method, path),
