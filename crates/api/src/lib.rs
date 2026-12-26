@@ -55,6 +55,7 @@ pub mod charging;
 pub mod climate;
 pub mod storage_repair;
 pub mod tailscale;
+pub mod fleet;
 pub mod profile;
 pub mod wifi_firmware;
 pub mod integration;

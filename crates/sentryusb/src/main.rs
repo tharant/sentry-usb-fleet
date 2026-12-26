@@ -408,6 +408,8 @@ async fn main() {
 
     // Resume setup if it was interrupted by a reboot (e.g. dwc2 overlay, root shrink)
     sentryusb_api::setup::auto_resume_setup(hub.clone());
+    // Best-effort outbound fleet heartbeat when FLEET_ENABLED and enrolled.
+    sentryusb_api::fleet::spawn_agent();
 
     // Resume Away Mode if the flag file still has time remaining.
     sentryusb_api::away_mode::restore_from_file();

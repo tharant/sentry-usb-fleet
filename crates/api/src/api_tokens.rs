@@ -376,6 +376,8 @@ pub(crate) fn bearer_may_use(method: &Method, path: &str) -> bool {
                 | "/api/status/storage"
                 | "/api/profile"
                 | "/api/system/version"
+                | "/api/fleet/info"
+                | "/api/fleet/status"
                 | "/api/drives"
                 | "/api/drives/routes"
                 | "/api/drives/clip-ids"

@@ -176,6 +176,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/tailscale/disconnect", post(crate::tailscale::disconnect))
         .route("/api/tailscale/logout", post(crate::tailscale::logout))
         .route("/api/tailscale/clear-key", post(crate::tailscale::clear_key))
+        // Optional outbound link to the SentryUSB-Fleet service.
+        .route("/api/fleet/info", get(crate::fleet::get_info))
+        .route("/api/fleet/status", get(crate::fleet::get_info))
+        .route("/api/fleet/enroll", post(crate::fleet::enroll))
         // Storage repair
         .route("/api/storage/health", get(crate::storage_repair::storage_health))
         .route("/api/storage/repair", get(crate::storage_repair::repair_status).post(crate::storage_repair::storage_repair))

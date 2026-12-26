@@ -275,6 +275,16 @@ export CAM_SIZE=40G
 #export TAILSCALE_ACCEPT_ROUTES=false
 #export TAILSCALE_ACCEPT_DNS=false
 
+# ── SentryUSB-Fleet service (optional) ──────────────────────────────────────
+# Send best-effort heartbeats and enroll this Pi with the tailnet fleet
+# service. The per-Pi edge token is stored in a 0600 file, never in this file.
+# Enroll from Settings or POST /api/fleet/enroll with a one-time code.
+#export FLEET_ENABLED=false
+#export FLEET_URL=https://fleet.lab.tharant.net
+#export FLEET_TOKEN_FILE=/root/.sentryusb/fleet-token
+# Stable fleet identity; auto-derived from /etc/machine-id when unset.
+#export PI_ID=
+
 # Uncomment if setting up shell notifications.
 # export NOTIFICATION_COMMAND_ENABLED=true
 # export NOTIFICATION_COMMAND_START="ssh root@remote-server 'command args'"
