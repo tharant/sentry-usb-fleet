@@ -1,4 +1,5 @@
 import { rsyncSshPortError } from "./rsyncPort"
+import { tailscaleError } from "./tailscale"
 import type { SetupFormData } from "./types"
 
 export function networkError(data: SetupFormData): string | null {
@@ -143,7 +144,7 @@ export function getStepError(stepIdx: number, data: SetupFormData, setupAlreadyF
       return !setupAlreadyFinished && data._analytics_ready !== "true"
         ? "Load your privacy settings to continue."
         : null
-    case 2: return networkError(data)
+    case 2: return networkError(data) ?? tailscaleError(data)
     case 3: return storageError(data)
     // case 4 is the Community step — no validation needed (both can be unchecked)
     case 5: return archiveError(data)
@@ -159,7 +160,7 @@ export function getStepError(stepIdx: number, data: SetupFormData, setupAlreadyF
  * a screen that edits all of them together.
  */
 export function configErrors(data: SetupFormData): string[] {
-  return [networkError, storageError, archiveError, keepAwakeError, notificationsError, securityError]
+  return [networkError, tailscaleError, storageError, archiveError, keepAwakeError, notificationsError, securityError]
     .map((check) => check(data))
     .filter((error): error is string => error !== null)
 }

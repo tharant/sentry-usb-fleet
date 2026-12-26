@@ -4,6 +4,7 @@ import { preferencesChanged, readAllPreferences } from "@/lib/preferences"
 import { detectDestructiveChanges, destructiveKeys, type DestructiveChange } from "@/lib/setup/destructive"
 import { requiredByProvider } from "@/lib/setup/notificationFields"
 import { SIZE_FIELDS, THRESHOLD_FIELDS, thresholdForFile } from "@/lib/setup/requestBody"
+import { TAILSCALE_AUTH_KEY_KEY } from "@/lib/setup/tailscale"
 import type { SetupFormData } from "@/lib/setup/types"
 import { configErrors } from "@/lib/setup/validation"
 import { UNIT_KEYS, refreshUnits } from "@/lib/units"
@@ -245,9 +246,13 @@ export function withoutDestructive(original: SetupFormData, draft: SetupFormData
   return safe
 }
 
+/** Keys that are sent once but never written back to the config file. */
+const NOT_PERSISTED_KEYS = new Set([TAILSCALE_AUTH_KEY_KEY])
+
 /** A draft as the file will hold it once applied: no cleared keys, no editing-only ones. */
 function asSaved(draft: SetupFormData): SetupFormData {
-  return Object.fromEntries(Object.entries(draft).filter(([key, value]) => value !== "" && !key.startsWith("_")))
+  return Object.fromEntries(Object.entries(draft).filter(([key, value]) =>
+    value !== "" && !key.startsWith("_") && !NOT_PERSISTED_KEYS.has(key)))
 }
 
 // ── Reading and saving ──

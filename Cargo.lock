@@ -2725,6 +2725,7 @@ dependencies = [
  "sentryusb-gadget",
  "sentryusb-shell",
  "sentryusb-tesla-ble",
+ "serde",
  "serde_json",
  "tokio",
  "tracing",

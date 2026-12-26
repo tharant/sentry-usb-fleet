@@ -224,7 +224,21 @@ pub async fn save_setup_config(
 ) -> (StatusCode, Json<serde_json::Value>) {
     // Archive reachability probes consume ARCHIVE_SERVER; derive it for rsync
     // without overwriting an explicit value.
-    let body = mirror_archive_server(body);
+    let mut body = mirror_archive_server(body);
+
+    // The one-time Tailscale enrollment key is never written to
+    // sentryusb.conf (which is returned by GET /api/setup/config and copied
+    // into backups). Stage it in a 0600 file for the setup runner instead.
+    let auth_key_action = match body.remove(sentryusb_config::TAILSCALE_AUTH_KEY_KEY) {
+        Some(raw) => match sentryusb_config::validate_tailscale_auth_key(&raw) {
+            Ok(key) => Some(key),
+            Err(error) => return crate::json_error(StatusCode::BAD_REQUEST, &error),
+        },
+        None => None,
+    };
+    if let Err(error) = sentryusb_config::validate_tailscale_settings(&body) {
+        return crate::json_error(StatusCode::BAD_REQUEST, &error);
+    }
 
     let hostname = hostname_to_apply(&body, is_setup_finished());
     let config_path = sentryusb_config::find_config_path();
@@ -243,6 +257,21 @@ pub async fn save_setup_config(
     .unwrap_or_else(|e| Err(anyhow::anyhow!("config write task failed: {e}")));
     match written {
         Ok(()) => {
+            if let Some(key) = auth_key_action {
+                let staged = match key {
+                    Some(key) => sentryusb_setup::tailscale::store_enrollment_key(&key),
+                    None => {
+                        sentryusb_setup::tailscale::clear_enrollment_key();
+                        Ok(())
+                    }
+                };
+                if let Err(e) = staged {
+                    return crate::json_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        &format!("Failed to stage the Tailscale enrollment key: {e}"),
+                    );
+                }
+            }
             // HOME_ASSISTANT_ENABLED applies as soon as it is saved.
             crate::integration::reload_setting(&s.auth);
             apply_saved_hostname(hostname).await;

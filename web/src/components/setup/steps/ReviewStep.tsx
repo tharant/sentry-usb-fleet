@@ -1,11 +1,28 @@
 import { CheckCircleIcon } from "@/components/icons"
 import type { StepProps } from "../SetupWizard"
 import { HOME_ASSISTANT_SETTING, homeAssistantEnabled } from "../homeAssistant"
+import {
+  TAILSCALE_ACCEPT_DNS_KEY,
+  TAILSCALE_ACCEPT_ROUTES_KEY,
+  TAILSCALE_ADVERTISE_TAGS_KEY,
+  TAILSCALE_AUTH_KEY_KEY,
+  TAILSCALE_ENABLED_KEY,
+  TAILSCALE_HOSTNAME_KEY,
+  TAILSCALE_LOGIN_SERVER_KEY,
+  tailscaleEnabled,
+} from "../tailscale"
 
 const sections = [
   {
     title: "Network",
     fields: ["SENTRYUSB_HOSTNAME", "AP_SSID", "AP_PASS", "AP_IP"],
+  },
+  {
+    title: "Tailscale",
+    fields: [
+      TAILSCALE_ENABLED_KEY, TAILSCALE_HOSTNAME_KEY, TAILSCALE_LOGIN_SERVER_KEY, TAILSCALE_ADVERTISE_TAGS_KEY,
+      TAILSCALE_ACCEPT_ROUTES_KEY, TAILSCALE_ACCEPT_DNS_KEY, TAILSCALE_AUTH_KEY_KEY,
+    ],
   },
   {
     title: "Storage",
@@ -56,7 +73,7 @@ function formatReviewValue(key: string, value: string, data: StepProps["data"]):
   const sensitiveKeys = ["WIFIPASS", "SHARE_PASSWORD", "AP_PASS", "WEB_PASSWORD",
     "TESLAFI_API_TOKEN", "TESSIE_API_TOKEN", "AWS_SECRET_ACCESS_KEY",
     "MATRIX_PASSWORD", "PUSHOVER_APP_KEY", "GOTIFY_APP_TOKEN",
-    "TELEGRAM_BOT_TOKEN", "IFTTT_KEY"]
+    "TELEGRAM_BOT_TOKEN", "IFTTT_KEY", TAILSCALE_AUTH_KEY_KEY]
   if (sensitiveKeys.includes(key) && value) {
     return "••••••••"
   }
@@ -84,6 +101,12 @@ function formatReviewValue(key: string, value: string, data: StepProps["data"]):
   }
   if (key === "RTC_BATTERY_ENABLED" || key === "RTC_TRICKLE_CHARGE") {
     return value === "true" ? "Enabled" : "Disabled"
+  }
+  if (key === TAILSCALE_ENABLED_KEY) {
+    return tailscaleEnabled(data) ? "Enabled" : "Disabled"
+  }
+  if (key === TAILSCALE_ACCEPT_ROUTES_KEY || key === TAILSCALE_ACCEPT_DNS_KEY) {
+    return ["true", "yes", "1", "on"].includes(value.trim().toLowerCase()) ? "Enabled" : "Disabled"
   }
   return value
 }
@@ -115,7 +138,13 @@ export function ReviewStep({ data, setupAlreadyFinished }: StepProps) {
         // always shows: unset means on.
         const activeFields = section.fields.filter((f) => f === "NFS_VERSION"
           ? data.ARCHIVE_SYSTEM === "nfs"
-          : f === HOME_ASSISTANT_SETTING || (data[f] && data[f].trim() !== ""))
+          : f === HOME_ASSISTANT_SETTING
+            ? true
+            : f === TAILSCALE_ENABLED_KEY
+              ? tailscaleEnabled(data)
+              : (f === TAILSCALE_ACCEPT_ROUTES_KEY || f === TAILSCALE_ACCEPT_DNS_KEY)
+                ? tailscaleEnabled(data)
+                : !!(data[f] && data[f].trim() !== ""))
         if (activeFields.length === 0) return null
 
         return (

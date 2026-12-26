@@ -28,6 +28,7 @@ You can change reporting any time at **Settings → Security & Privacy → Priva
 ## 3. Network
 
 - **Device Hostname** — defaults to `sentryusb`. Leave it unless you have a reason to change. The Pi is reachable at `http://<hostname>.local`.
+- **Tailscale** (optional) — turn on **Join this Pi to my tailnet** to install Tailscale and connect to Tailscale or a custom Headscale login server. You can enter a one-time auth key here or leave it empty and sign in from **Settings → Network & Remote Access** after setup. See [Tailscale](Tailscale).
 - **WiFi Access Point** (optional) — broadcast a backup WiFi network from the Pi itself. Useful when you're away from home WiFi and want to reach the web UI from your phone. Turn on **Enable WiFi Access Point**, then set **AP SSID** (the network's name) and **AP Password** (at least 8 characters). **AP IP Address** is optional and defaults to `192.168.66.1`.
 
 Your home WiFi itself is set when you write the SD card in Raspberry Pi Imager, not in the wizard.

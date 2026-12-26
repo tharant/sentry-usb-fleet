@@ -22,6 +22,13 @@ const CONFIG_GROUPS: Record<string, { label: string; keys: string[] }> = {
     label: "Network",
     keys: ["SENTRYUSB_HOSTNAME", "AP_SSID", "AP_PASS", "AP_IP"],
   },
+  tailscale: {
+    label: "Tailscale",
+    keys: [
+      "TAILSCALE_ENABLED", "TAILSCALE_HOSTNAME", "TAILSCALE_LOGIN_SERVER", "TAILSCALE_AUTH_KEY",
+      "TAILSCALE_ADVERTISE_TAGS", "TAILSCALE_ACCEPT_ROUTES", "TAILSCALE_ACCEPT_DNS",
+    ],
+  },
   storage: {
     label: "Storage",
     keys: [
@@ -94,6 +101,13 @@ function friendlyLabel(key: string): string {
     AP_SSID: "AP SSID",
     AP_PASS: "AP Password",
     AP_IP: "AP IP Address",
+    TAILSCALE_ENABLED: "Tailscale",
+    TAILSCALE_HOSTNAME: "Tailscale Hostname",
+    TAILSCALE_LOGIN_SERVER: "Tailscale Login Server",
+    TAILSCALE_AUTH_KEY: "Tailscale Auth Key",
+    TAILSCALE_ADVERTISE_TAGS: "Tailscale Tags",
+    TAILSCALE_ACCEPT_ROUTES: "Accept Tailnet Routes",
+    TAILSCALE_ACCEPT_DNS: "Use MagicDNS",
     camsize: "Dashcam Size",
     musicsize: "Music Size",
     lightshowsize: "Light Show Size",

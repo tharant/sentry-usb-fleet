@@ -276,6 +276,9 @@ pub async fn run_full_setup(emitter: SetupEmitter) -> Result<()> {
     // Avahi mDNS.
     crate::system::configure_avahi(&env, &emitter).await?;
 
+    // Tailscale VPN (silent when disabled and not configured).
+    crate::tailscale::configure(&env, &emitter).await?;
+
     // Snapshot automount (autofs → /tmp/snapshots). Needed before the
     // readonly phase so /etc/auto.master.d is writable.
     crate::automount::configure_automount(&emitter).await?;

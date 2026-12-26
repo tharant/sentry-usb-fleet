@@ -155,6 +155,154 @@ pub fn validate_nfs_version(config: &SetupConfig) -> std::result::Result<NfsVers
     }
 }
 
+// ── Tailscale ──────────────────────────────────────────────────────────────
+
+pub const TAILSCALE_ENABLED_KEY: &str = "TAILSCALE_ENABLED";
+pub const TAILSCALE_LOGIN_SERVER_KEY: &str = "TAILSCALE_LOGIN_SERVER";
+pub const TAILSCALE_HOSTNAME_KEY: &str = "TAILSCALE_HOSTNAME";
+pub const TAILSCALE_ADVERTISE_TAGS_KEY: &str = "TAILSCALE_ADVERTISE_TAGS";
+pub const TAILSCALE_ACCEPT_ROUTES_KEY: &str = "TAILSCALE_ACCEPT_ROUTES";
+pub const TAILSCALE_ACCEPT_DNS_KEY: &str = "TAILSCALE_ACCEPT_DNS";
+/// One-time enrollment key. It is never persisted in `sentryusb.conf`; the
+/// API moves it to a 0600 file under `/mutable/.tailscale` and the setup
+/// runner consumes it. The key stays here so validation and request parsing
+/// share one name.
+pub const TAILSCALE_AUTH_KEY_KEY: &str = "TAILSCALE_AUTH_KEY";
+
+/// Validated Tailscale settings from `sentryusb.conf`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TailscaleSettings {
+    pub enabled: bool,
+    pub login_server: Option<String>,
+    pub hostname: Option<String>,
+    pub advertise_tags: Vec<String>,
+    pub accept_routes: bool,
+    pub accept_dns: bool,
+}
+
+fn config_bool(config: &SetupConfig, key: &str, default: bool) -> bool {
+    match config.get(key).map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("true" | "yes" | "1" | "on") => true,
+        Some("false" | "no" | "0" | "off") => false,
+        _ => default,
+    }
+}
+
+/// A coordination-server base URL. Empty means Tailscale's hosted service;
+/// Headscale users put their instance's URL here.
+pub fn validate_tailscale_login_server(raw: &str) -> std::result::Result<Option<String>, String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    if raw.len() > 512 || raw.chars().any(|c| c.is_whitespace() || c.is_control() || matches!(c, '@' | '?' | '#')) {
+        return Err(format!("{TAILSCALE_LOGIN_SERVER_KEY} must be a single http:// or https:// URL"));
+    }
+    let lower = raw.to_ascii_lowercase();
+    let rest = lower.strip_prefix("https://").or_else(|| lower.strip_prefix("http://"))
+        .ok_or_else(|| format!("{TAILSCALE_LOGIN_SERVER_KEY} must start with http:// or https://"))?;
+    let authority = rest.split('/').next().unwrap_or("");
+    if authority.is_empty() {
+        return Err(format!("{TAILSCALE_LOGIN_SERVER_KEY} is missing a host name"));
+    }
+    Ok(Some(raw.trim_end_matches('/').to_string()))
+}
+
+/// A DNS label for the device's MagicDNS name. Empty means use the system
+/// hostname (`SENTRYUSB_HOSTNAME`).
+pub fn validate_tailscale_hostname(raw: &str) -> std::result::Result<Option<String>, String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    let valid = (1..=63).contains(&raw.len())
+        && raw.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        && !raw.starts_with('-')
+        && !raw.ends_with('-');
+    if !valid {
+        return Err(format!("{TAILSCALE_HOSTNAME_KEY} must be letters, numbers and hyphens only, 1 to 63 characters"));
+    }
+    Ok(Some(raw.to_string()))
+}
+
+/// A one-time auth/pre-auth key. Kept out of logs and config files.
+pub fn validate_tailscale_auth_key(raw: &str) -> std::result::Result<Option<String>, String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    if raw.len() > 512 || raw.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(format!("{TAILSCALE_AUTH_KEY_KEY} must be a single key with no spaces"));
+    }
+    Ok(Some(raw.to_string()))
+}
+
+/// Comma-separated `tag:name` entries for `--advertise-tags`.
+pub fn validate_tailscale_advertise_tags(raw: &str) -> std::result::Result<Vec<String>, String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut tags = Vec::new();
+    for part in raw.split(',') {
+        let tag = part.trim();
+        let name = tag.strip_prefix("tag:").unwrap_or("");
+        let valid = !name.is_empty()
+            && name.len() <= 64
+            && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+        if !valid {
+            return Err(format!("{TAILSCALE_ADVERTISE_TAGS_KEY} entries must look like tag:name, got {tag:?}"));
+        }
+        if !tags.iter().any(|existing| existing == tag) {
+            tags.push(tag.to_string());
+        }
+    }
+    Ok(tags)
+}
+
+/// Validate every Tailscale key in `sentryusb.conf` and return the typed settings.
+pub fn validate_tailscale_settings(config: &SetupConfig) -> std::result::Result<TailscaleSettings, String> {
+    let login_server = validate_tailscale_login_server(
+        config.get(TAILSCALE_LOGIN_SERVER_KEY).map_or("", String::as_str),
+    )?;
+    let hostname = validate_tailscale_hostname(
+        config.get(TAILSCALE_HOSTNAME_KEY).map_or("", String::as_str),
+    )?;
+    let advertise_tags = validate_tailscale_advertise_tags(
+        config.get(TAILSCALE_ADVERTISE_TAGS_KEY).map_or("", String::as_str),
+    )?;
+    Ok(TailscaleSettings {
+        enabled: config_bool(config, TAILSCALE_ENABLED_KEY, false),
+        login_server,
+        hostname,
+        advertise_tags,
+        accept_routes: config_bool(config, TAILSCALE_ACCEPT_ROUTES_KEY, false),
+        accept_dns: config_bool(config, TAILSCALE_ACCEPT_DNS_KEY, false),
+    })
+}
+
+/// The argv for `tailscale up`, without the binary name. Every flag is passed
+/// on every run (with `--reset`) so changing the coordination server or
+/// hostname in Settings actually replaces the old preferences.
+pub fn tailscale_up_args(settings: &TailscaleSettings, auth_key_file: Option<&str>) -> Vec<String> {
+    let mut args: Vec<String> = vec!["up".into(), "--reset".into()];
+    if let Some(hostname) = &settings.hostname {
+        args.push(format!("--hostname={hostname}"));
+    }
+    if let Some(server) = &settings.login_server {
+        args.push(format!("--login-server={server}"));
+    }
+    args.push(format!("--accept-routes={}", settings.accept_routes));
+    args.push(format!("--accept-dns={}", settings.accept_dns));
+    if !settings.advertise_tags.is_empty() {
+        args.push(format!("--advertise-tags={}", settings.advertise_tags.join(",")));
+    }
+    if let Some(path) = auth_key_file {
+        args.push(format!("--auth-key=file:{path}"));
+    }
+    args
+}
+
 /// Reads a sentryusb.conf file and returns both active (exported) and
 /// commented-out variables.
 pub fn parse_file(path: &str) -> Result<(SetupConfig, SetupConfig)> {
@@ -666,5 +814,114 @@ mod tests {
         // fall back to the default instead of failing the transfer.
         assert_eq!(rsync_ssh_port(&cfg_with_port("not-a-port")), None);
         assert_eq!(rsync_ssh_port(&cfg_with_port("23232")), Some(23232));
+    }
+
+    fn tailscale_cfg(pairs: &[(&str, &str)]) -> SetupConfig {
+        pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    }
+
+    #[test]
+    fn tailscale_login_server_accepts_tailscale_and_headscale_urls() {
+        assert_eq!(validate_tailscale_login_server(""), Ok(None));
+        assert_eq!(validate_tailscale_login_server("   "), Ok(None));
+        assert_eq!(
+            validate_tailscale_login_server("https://controlplane.tailscale.com"),
+            Ok(Some("https://controlplane.tailscale.com".into()))
+        );
+        assert_eq!(
+            validate_tailscale_login_server(" https://headscale.example.com/ "),
+            Ok(Some("https://headscale.example.com".into()))
+        );
+        assert_eq!(
+            validate_tailscale_login_server("http://headscale.local:8080"),
+            Ok(Some("http://headscale.local:8080".into()))
+        );
+    }
+
+    #[test]
+    fn tailscale_login_server_rejects_garbage() {
+        for bad in [
+            "headscale.example.com",
+            "ftp://headscale.example.com",
+            "https://",
+            "https://user@headscale.example.com",
+            "https://headscale.example.com/path?x=1",
+            "https://headscale.example.com/#x",
+            "https://headscale.example.com\nrm -rf /",
+            "https://head scale.example.com",
+        ] {
+            assert!(validate_tailscale_login_server(bad).is_err(), "{bad:?} must be rejected");
+        }
+    }
+
+    #[test]
+    fn tailscale_hostname_is_a_dns_label() {
+        assert_eq!(validate_tailscale_hostname(""), Ok(None));
+        assert_eq!(validate_tailscale_hostname("sentryusb-1"), Ok(Some("sentryusb-1".into())));
+        for bad in ["-pi", "pi-", "pi_1", "pi.local", "a b", &"a".repeat(64)] {
+            assert!(validate_tailscale_hostname(bad).is_err(), "{bad:?} must be rejected");
+        }
+    }
+
+    #[test]
+    fn tailscale_auth_key_is_single_token() {
+        assert_eq!(validate_tailscale_auth_key("  "), Ok(None));
+        assert_eq!(
+            validate_tailscale_auth_key(" tskey-auth-abc123 "),
+            Ok(Some("tskey-auth-abc123".into()))
+        );
+        assert!(validate_tailscale_auth_key("key with space").is_err());
+        assert!(validate_tailscale_auth_key("key\nother").is_err());
+    }
+
+    #[test]
+    fn tailscale_tags_parse_and_deduplicate() {
+        assert_eq!(validate_tailscale_advertise_tags(""), Ok(Vec::new()));
+        assert_eq!(
+            validate_tailscale_advertise_tags("tag:sentryusb, tag:pi, tag:sentryusb"),
+            Ok(vec!["tag:sentryusb".to_string(), "tag:pi".to_string()])
+        );
+        for bad in ["sentryusb", "tag:", "tag:bad name", "tag:bad/tag"] {
+            assert!(validate_tailscale_advertise_tags(bad).is_err(), "{bad:?} must be rejected");
+        }
+    }
+
+    #[test]
+    fn tailscale_settings_validate_and_build_up_args() {
+        let cfg = tailscale_cfg(&[
+            (TAILSCALE_ENABLED_KEY, "true"),
+            (TAILSCALE_LOGIN_SERVER_KEY, "https://headscale.example.com"),
+            (TAILSCALE_HOSTNAME_KEY, "sentryusb-01"),
+            (TAILSCALE_ADVERTISE_TAGS_KEY, "tag:sentryusb"),
+            (TAILSCALE_ACCEPT_ROUTES_KEY, "true"),
+            (TAILSCALE_ACCEPT_DNS_KEY, "false"),
+        ]);
+        let settings = validate_tailscale_settings(&cfg).unwrap();
+        assert!(settings.enabled);
+        assert_eq!(settings.login_server.as_deref(), Some("https://headscale.example.com"));
+        assert_eq!(settings.hostname.as_deref(), Some("sentryusb-01"));
+        assert_eq!(settings.advertise_tags, vec!["tag:sentryusb"]);
+        assert!(settings.accept_routes);
+        assert!(!settings.accept_dns);
+        assert_eq!(
+            tailscale_up_args(&settings, Some("/run/key")),
+            vec![
+                "up",
+                "--reset",
+                "--hostname=sentryusb-01",
+                "--login-server=https://headscale.example.com",
+                "--accept-routes=true",
+                "--accept-dns=false",
+                "--advertise-tags=tag:sentryusb",
+                "--auth-key=file:/run/key",
+            ]
+        );
+
+        let defaults = validate_tailscale_settings(&SetupConfig::new()).unwrap();
+        assert_eq!(defaults, TailscaleSettings::default());
+        assert_eq!(
+            tailscale_up_args(&defaults, None),
+            vec!["up", "--reset", "--accept-routes=false", "--accept-dns=false"]
+        );
     }
 }

@@ -263,6 +263,18 @@ export CAM_SIZE=40G
 # for that username and password once.
 # export HOME_ASSISTANT_ENABLED=false
 
+# ── Tailscale VPN ──────────────────────────────────────────────────────────
+# Join the Pi to a Tailscale or Headscale tailnet. Applying these settings
+# installs Tailscale if needed and starts tailscaled. Leave TAILSCALE_AUTH_KEY
+# unset to finish joining from Settings -> Network & Remote Access in a browser;
+# a one-time key entered in the wizard is used once and not saved in this file.
+#export TAILSCALE_ENABLED=false
+#export TAILSCALE_HOSTNAME=sentryusb
+#export TAILSCALE_LOGIN_SERVER=https://controlplane.tailscale.com
+#export TAILSCALE_ADVERTISE_TAGS=tag:sentryusb
+#export TAILSCALE_ACCEPT_ROUTES=false
+#export TAILSCALE_ACCEPT_DNS=false
+
 # Uncomment if setting up shell notifications.
 # export NOTIFICATION_COMMAND_ENABLED=true
 # export NOTIFICATION_COMMAND_START="ssh root@remote-server 'command args'"

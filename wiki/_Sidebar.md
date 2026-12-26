@@ -5,6 +5,7 @@
 - [Rock 4C+ Setup](Rock-4C-Plus-Setup)
 - [Setup Wizard Guide](Setup-Wizard-Guide)
 - [Settings](Settings)
+- [Tailscale](Tailscale)
 - [Drives](Drives)
 - [Tesla BLE Telemetry](Tesla-BLE-Telemetry)
 - [Archive Methods](Archive-Methods)

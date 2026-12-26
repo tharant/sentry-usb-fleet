@@ -141,6 +141,15 @@ export const SETTINGS_META: Record<string, SettingMeta> = {
   // ── Network & Remote Access ──
   // The Pi takes the new name when it is saved (apply_saved_hostname).
   SENTRYUSB_HOSTNAME: live("network", "Hostname"),
+  // Tailscale is installed and joined by a setup run. The auth key is staged
+  // in a 0600 file and never written back to sentryusb.conf.
+  TAILSCALE_ENABLED: setup("network", "Tailscale VPN", { values: ON_OFF }),
+  TAILSCALE_HOSTNAME: setup("network", "Tailscale hostname"),
+  TAILSCALE_LOGIN_SERVER: setup("network", "Tailscale login server"),
+  TAILSCALE_AUTH_KEY: setup("network", "Tailscale auth key", { secret: true }),
+  TAILSCALE_ADVERTISE_TAGS: setup("network", "Tailscale tags"),
+  TAILSCALE_ACCEPT_ROUTES: setup("network", "Accept tailnet routes", { values: ON_OFF }),
+  TAILSCALE_ACCEPT_DNS: setup("network", "Use Tailscale MagicDNS", { values: ON_OFF }),
   // Read-only: the access point is on while AP_SSID is set.
   _AP_ENABLED: setup("network", "WiFi access point", {
     derive: (data) => (data.AP_SSID ? "true" : "false"),

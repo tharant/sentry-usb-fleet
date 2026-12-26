@@ -3,6 +3,7 @@ import CloudPairingSection from "@/components/CloudPairingSection"
 import { AwayModeRows } from "@/components/settings/areas/network/AwayModeRows"
 import { EthernetRow, HostnameRow, WifiRow } from "@/components/settings/areas/network/ConnectionRows"
 import { HotspotRows } from "@/components/settings/areas/network/HotspotRows"
+import { TailscaleRows } from "@/components/settings/areas/network/TailscaleRows"
 import { TravelModeRows } from "@/components/settings/areas/network/TravelModeRows"
 import { AreaActions, RowButton, SettingsBlock, SettingsGroup } from "@/components/settings/rows/SettingsRows"
 import { useSettingsShell } from "../shellContext"
@@ -27,6 +28,10 @@ export default function NetworkArea() {
         <WifiRow status={status} />
         <EthernetRow status={status} />
         <HostnameRow />
+      </SettingsGroup>
+
+      <SettingsGroup title="Tailscale">
+        <TailscaleRows />
       </SettingsGroup>
 
       <SettingsGroup title="Hotspot">

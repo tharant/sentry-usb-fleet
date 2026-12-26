@@ -2,6 +2,21 @@ import { InfoIcon, SensorsIcon, WifiIcon } from "@/components/icons"
 import type { StepProps } from "../SetupWizard"
 import { SecretInput } from "../SecretInput"
 import { cn } from "@/lib/utils"
+import {
+  TAILSCALE_ACCEPT_DNS_KEY,
+  TAILSCALE_ACCEPT_ROUTES_KEY,
+  TAILSCALE_ADVERTISE_TAGS_KEY,
+  TAILSCALE_AUTH_KEY_KEY,
+  TAILSCALE_ENABLED_KEY,
+  TAILSCALE_HINT,
+  TAILSCALE_HOSTNAME_KEY,
+  TAILSCALE_LOGIN_SERVER_KEY,
+  tailscaleAuthKeyError,
+  tailscaleEnabled,
+  tailscaleHostnameError,
+  tailscaleLoginServerError,
+  tailscaleTagsError,
+} from "@/lib/setup/tailscale"
 
 function Field({
   label,
@@ -56,6 +71,11 @@ function Field({
 
 export function NetworkStep({ data, onChange, onBatchChange }: StepProps) {
   const apEnabled = !!data.AP_SSID
+  const tailscaleOn = tailscaleEnabled(data)
+  const loginServerError = tailscaleLoginServerError(data)
+  const hostnameError = tailscaleHostnameError(data)
+  const authKeyError = tailscaleAuthKeyError(data)
+  const tagsError = tailscaleTagsError(data)
 
   return (
     <div className="space-y-6">
@@ -96,6 +116,104 @@ export function NetworkStep({ data, onChange, onBatchChange }: StepProps) {
           onChange={onChange}
           hint="The device will be accessible at hostname.local (e.g. sentryusb.local)"
         />
+      </div>
+
+      {/* Tailscale */}
+      <div>
+        <h4 className="mb-2 text-sm font-semibold text-slate-300">Tailscale</h4>
+        <label className="flex cursor-pointer items-center gap-2">
+          <input
+            type="checkbox"
+            aria-label="Enable Tailscale"
+            checked={tailscaleOn}
+            onChange={(e) => onChange(TAILSCALE_ENABLED_KEY, e.target.checked ? "true" : "false")}
+            className="h-4 w-4 rounded border-white/20 bg-white/5 accent-blue-500"
+          />
+          <span className="text-sm text-slate-300">Join this Pi to my tailnet</span>
+        </label>
+        <p className="mt-1 text-xs text-slate-500">{TAILSCALE_HINT}</p>
+
+        {tailscaleOn && (
+          <div className="mt-4 space-y-3">
+            <div className="grid gap-3 sm:grid-cols-2">
+              <Field
+                label="Tailscale Hostname"
+                field={TAILSCALE_HOSTNAME_KEY}
+                placeholder={data.SENTRYUSB_HOSTNAME || "sentryusb"}
+                data={data}
+                onChange={onChange}
+                hint="Defaults to the device hostname. Shown in your tailnet list."
+                error={!!hostnameError}
+              />
+              <Field
+                label="Login Server (optional)"
+                field={TAILSCALE_LOGIN_SERVER_KEY}
+                placeholder="https://controlplane.tailscale.com"
+                data={data}
+                onChange={onChange}
+                hint="Leave empty for Tailscale, or enter your Headscale URL."
+                error={!!loginServerError}
+              />
+            </div>
+            {hostnameError && <p role="alert" className="text-xs text-red-400">{hostnameError}</p>}
+            {loginServerError && <p role="alert" className="text-xs text-red-400">{loginServerError}</p>}
+
+            <Field
+              label="Auth Key (optional)"
+              field={TAILSCALE_AUTH_KEY_KEY}
+              type="password"
+              placeholder="Leave empty to sign in in a browser"
+              data={data}
+              onChange={onChange}
+              hint="Used once to join and removed from the Pi after connecting. Leave empty to sign in at the Pi's tailnet address."
+              error={!!authKeyError}
+            />
+            {authKeyError && <p role="alert" className="text-xs text-red-400">{authKeyError}</p>}
+
+            <Field
+              label="Tags (optional)"
+              field={TAILSCALE_ADVERTISE_TAGS_KEY}
+              placeholder="tag:sentryusb"
+              data={data}
+              onChange={onChange}
+              hint="Comma-separated tags, e.g. tag:sentryusb"
+              error={!!tagsError}
+            />
+            {tagsError && <p role="alert" className="text-xs text-red-400">{tagsError}</p>}
+
+            <label className="flex cursor-pointer items-start gap-2">
+              <input
+                type="checkbox"
+                checked={["true", "yes", "1", "on"].includes((data[TAILSCALE_ACCEPT_ROUTES_KEY] ?? "").trim().toLowerCase())}
+                onChange={(e) => onChange(TAILSCALE_ACCEPT_ROUTES_KEY, e.target.checked ? "true" : "false")}
+                className="mt-0.5 h-4 w-4 rounded border-white/20 bg-white/5 accent-blue-500"
+              />
+              <span className="text-sm text-slate-300">
+                Accept routes from the tailnet
+                <span className="mt-0.5 block text-xs text-slate-500">
+                  Needed when the archive is reached through a subnet router.
+                </span>
+              </span>
+            </label>
+            <label className="flex cursor-pointer items-start gap-2">
+              <input
+                type="checkbox"
+                checked={["true", "yes", "1", "on"].includes((data[TAILSCALE_ACCEPT_DNS_KEY] ?? "").trim().toLowerCase())}
+                onChange={(e) => onChange(TAILSCALE_ACCEPT_DNS_KEY, e.target.checked ? "true" : "false")}
+                className="mt-0.5 h-4 w-4 rounded border-white/20 bg-white/5 accent-blue-500"
+              />
+              <span className="text-sm text-slate-300">
+                Use Tailscale MagicDNS
+                <span className="mt-0.5 block text-xs text-slate-500">
+                  Off keeps this Pi&apos;s current DNS. Turn on if you reach the archive by MagicDNS name.
+                </span>
+              </span>
+            </label>
+            <p className="rounded-lg border border-amber-500/20 bg-amber-500/5 px-3 py-2 text-xs text-amber-300">
+              Any device on your tailnet can reach this Pi&apos;s web interface. Set a Web Username and Password in Security.
+            </p>
+          </div>
+        )}
       </div>
 
       {/* Access Point */}

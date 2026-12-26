@@ -43,6 +43,8 @@ test("the metadata table says how each setting is saved and what changing it cos
     "RCLONE_PATH", "CAM_SIZE", "MUSIC_SIZE", "MUSIC_SHARE_NAME", "LIGHTSHOW_SIZE", "BOOMBOX_SIZE", "DATA_DRIVE",
     "USE_EXFAT", "_KEEP_AWAKE_METHOD", "BLE_KEEP_AWAKE_ENABLED", "TESLAFI_API_TOKEN", "TESSIE_API_TOKEN", "TESSIE_VIN",
     "KEEP_AWAKE_WEBHOOK_URL", "SENTRY_CASE", "TESLA_BLE_VIN", "AP_SSID", "AP_PASS", "AP_IP",
+    "TAILSCALE_ENABLED", "TAILSCALE_HOSTNAME", "TAILSCALE_LOGIN_SERVER", "TAILSCALE_AUTH_KEY",
+    "TAILSCALE_ADVERTISE_TAGS", "TAILSCALE_ACCEPT_ROUTES", "TAILSCALE_ACCEPT_DNS",
     "TIME_ZONE", "RTC_BATTERY_ENABLED", "RTC_TRICKLE_CHARGE", "WEB_USERNAME", "WEB_PASSWORD",
   ]
   for (const key of setup) assert.equal(SETTINGS_META[key]?.kind, "setup", key)
@@ -77,7 +79,7 @@ test("the metadata table says how each setting is saved and what changing it cos
   assert.deepEqual(destructive.sort(), ["BOOMBOX_SIZE", "CAM_SIZE", "DATA_DRIVE", "LIGHTSHOW_SIZE", "MUSIC_SIZE", "USE_EXFAT"])
   for (const key of destructive) assert.equal(SETTINGS_META[key].kind, "setup", key)
 
-  for (const key of ["SHARE_PASSWORD", "AP_PASS", "WEB_PASSWORD", "TESLAFI_API_TOKEN", "TESSIE_API_TOKEN", "KEEP_AWAKE_WEBHOOK_URL", "DISCORD_WEBHOOK_URL", "MATRIX_PASSWORD", "AWS_SECRET_ACCESS_KEY"]) {
+  for (const key of ["SHARE_PASSWORD", "AP_PASS", "WEB_PASSWORD", "TESLAFI_API_TOKEN", "TESSIE_API_TOKEN", "KEEP_AWAKE_WEBHOOK_URL", "DISCORD_WEBHOOK_URL", "MATRIX_PASSWORD", "AWS_SECRET_ACCESS_KEY", "TAILSCALE_AUTH_KEY"]) {
     assert.equal(SETTINGS_META[key].secret, true, key)
   }
   for (const key of ["ARCHIVE_SERVER", "AP_SSID", "SHARE_USER", "TESSIE_VIN"]) assert.ok(!SETTINGS_META[key].secret, key)

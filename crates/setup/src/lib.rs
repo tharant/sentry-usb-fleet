@@ -21,6 +21,7 @@ pub mod scripts;
 pub mod archive_runtime;
 pub mod automount;
 pub mod teslacam_mount;
+pub mod tailscale;
 pub mod verify;
 pub mod runner;
 
