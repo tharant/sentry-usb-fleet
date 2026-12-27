@@ -18,6 +18,7 @@ This directory holds the research and the plan for:
 | [NATIVE-APPS.md](NATIVE-APPS.md) | The iOS and Android architecture: playback, sync/offline, maps, push, performance, visual design, and accessibility |
 | [WEB-APP.md](WEB-APP.md) | The fleet web app stack, pages, reuse from the Pi SPA, and the Sentry-Manager evaluation |
 | [DECISIONS.md](DECISIONS.md) | Calls made in this plan, open questions for Jacob, and immediate next steps |
+| [ROLLOUT.md](ROLLOUT.md) | The phased rollout path from single-Pi image validation through fleet operations and native apps |
 | `research/api-surface.md` | Full inventory and exact shapes of the Pi's ~180 HTTP/WebSocket routes today |
 | `research/archive-media.md` | Archive loop, storage layout, drive data model, branch-only media work, and archived-viewing options |
 | `research/setup-wizard.md` | Setup wizard/config pipeline and Tailscale insertion points |
