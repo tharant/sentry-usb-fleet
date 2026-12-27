@@ -234,10 +234,20 @@ if [ -n "${1:-}" ] && [ -f "${1:-}" ]; then
     # convenience for local dev builds; production installs use the
     # download path below.)
     info "Installing binary from local path: $1"
+    LOCAL_BIN_DIR="$(dirname "$1")"
     for sfx in $SUFFIXES; do
         cp "$1" "$INSTALL_DIR/$BINARY_NAME-$sfx"
         chmod +x "$INSTALL_DIR/$BINARY_NAME-$sfx"
+        for extra in sentryusb-tesla-telemetry sentryusb-ble-action; do
+            if [ -f "$LOCAL_BIN_DIR/$extra" ]; then
+                cp "$LOCAL_BIN_DIR/$extra" "$INSTALL_DIR/$extra-$sfx"
+                chmod +x "$INSTALL_DIR/$extra-$sfx"
+            fi
+        done
     done
+    if [ ! -f "$LOCAL_BIN_DIR/sentryusb-tesla-telemetry" ] || [ ! -f "$LOCAL_BIN_DIR/sentryusb-ble-action" ]; then
+        warn "Local telemetry/ble-action binaries missing beside $1; BLE telemetry/actions may be unavailable"
+    fi
     ok "Local binary staged under $(echo "$SUFFIXES" | tr ' ' '\n' | wc -l) variant(s)"
 else
     info "Downloading SentryUSB binary variants from GitHub..."
@@ -265,6 +275,19 @@ fi
 # Keep scripts and services on the same source tag as the release binaries.
 # Local-binary development installs intentionally follow main.
 SOURCE_REF="${RELEASE_TAG:-main}"
+LOCAL_SOURCE_DIR="${SENTRYUSB_LOCAL_SOURCE_DIR:-}"
+
+# Fetch a repo file from a local source tree when one was supplied (offline /
+# private-fork image builds), otherwise from GitHub at REPO/SOURCE_REF.
+repo_fetch() {
+    local rel="$1" dest="$2" max_time="${3:-15}"
+    mkdir -p "$(dirname "$dest")"
+    if [ -n "$LOCAL_SOURCE_DIR" ] && [ -f "$LOCAL_SOURCE_DIR/$rel" ]; then
+        cp "$LOCAL_SOURCE_DIR/$rel" "$dest"
+        return 0
+    fi
+    curl -fsSL --max-time "$max_time" "https://raw.githubusercontent.com/${REPO}/${SOURCE_REF}/${rel}" -o "$dest"
+}
 
 # ── Picker script (selects the right binary at every service start) ──
 PICKER_URL="https://raw.githubusercontent.com/${REPO}/${SOURCE_REF}/pi-gen-sources/00-sentryusb-tweaks/files/sentryusb-pick-binary"
@@ -273,9 +296,9 @@ PICKER_LOCAL_FALLBACK="$(dirname "${1:-/dev/null}")/sentryusb-pick-binary"
 if [ -f "$PICKER_LOCAL_FALLBACK" ]; then
     install -m 755 "$PICKER_LOCAL_FALLBACK" "$PICKER_DST"
     ok "Picker installed from local path"
-elif curl -fsSL --max-time 10 "$PICKER_URL" -o "$PICKER_DST" 2>/dev/null; then
+elif repo_fetch "pi-gen-sources/00-sentryusb-tweaks/files/sentryusb-pick-binary" "$PICKER_DST" 10 2>/dev/null; then
     chmod +x "$PICKER_DST"
-    ok "Picker downloaded to $PICKER_DST"
+    ok "Picker installed to $PICKER_DST"
 else
     error_exit "Failed to install sentryusb-pick-binary — daemon won't start without it"
 fi
@@ -348,10 +371,10 @@ BLE_REPO_URL="https://raw.githubusercontent.com/${REPO}/${SOURCE_REF}/server/ble
 BLE_INSTALL_PATH="/root/bin/sentryusb-ble.py"
 mkdir -p /root/bin
 
-if curl -fsSL "$BLE_REPO_URL/sentryusb-ble.py" -o "$BLE_INSTALL_PATH" 2>/dev/null; then
+if repo_fetch "server/ble/sentryusb-ble.py" "$BLE_INSTALL_PATH" 30 2>/dev/null; then
     chmod +x "$BLE_INSTALL_PATH"
-    curl -fsSL "$BLE_REPO_URL/sentryusb-ble.service" -o /etc/systemd/system/sentryusb-ble.service 2>/dev/null || true
-    curl -fsSL "$BLE_REPO_URL/com.sentryusb.ble.conf" -o /etc/dbus-1/system.d/com.sentryusb.ble.conf 2>/dev/null || true
+    repo_fetch "server/ble/sentryusb-ble.service" /etc/systemd/system/sentryusb-ble.service 30 2>/dev/null || true
+    repo_fetch "server/ble/com.sentryusb.ble.conf" /etc/dbus-1/system.d/com.sentryusb.ble.conf 30 2>/dev/null || true
 
     apt-get install -y python3-dbus python3-gi bluez >/dev/null 2>&1 || warn "BLE daemon apt deps install failed — the daemon may not start"
     systemctl daemon-reload
@@ -404,8 +427,7 @@ ok "Gadget shims installed at /root/bin/{enable,disable}_gadget.sh"
 
 # Cache compatible XFS tools on the root card for offline recovery. Foreign
 # architecture libraries remain private to this helper, never installed globally.
-if curl -fsSL --max-time 30 "https://raw.githubusercontent.com/${REPO}/${SOURCE_REF}/run/xfs-repair-tool.py" \
-       -o /root/bin/xfs-repair-tool.py.tmp 2>/dev/null; then
+if repo_fetch "run/xfs-repair-tool.py" /root/bin/xfs-repair-tool.py.tmp 30 2>/dev/null; then
     mv /root/bin/xfs-repair-tool.py.tmp /root/bin/xfs-repair-tool.py
     chmod +x /root/bin/xfs-repair-tool.py
     if timeout 240 python3 /root/bin/xfs-repair-tool.py --cache-persistent; then
@@ -421,8 +443,7 @@ fi
 # /root/sentryusb.conf and export CAM_MOUNT / MUSIC_MOUNT / ARCHIVE_* etc.
 # Without it sentryusb-archive.service fails fast with "envsetup.sh: No such
 # file or directory" and respawns until systemd gives up.
-if curl -fsSL "https://raw.githubusercontent.com/${REPO}/${SOURCE_REF}/setup/pi/envsetup.sh" \
-       -o /root/bin/envsetup.sh 2>/dev/null; then
+if repo_fetch "setup/pi/envsetup.sh" /root/bin/envsetup.sh 30 2>/dev/null; then
     chmod +x /root/bin/envsetup.sh
     ok "envsetup.sh installed (archiveloop runtime config)"
 else
@@ -471,9 +492,9 @@ PATCHES_LOCAL="$(dirname "${1:-/dev/null}")/setup/pi/apply-runtime-patches.sh"
 if [ -f "$PATCHES_LOCAL" ]; then
     install -m 755 "$PATCHES_LOCAL" "$PATCHES_DST"
     ok "Runtime-patches script installed from local path"
-elif curl -fsSL --max-time 10 "$PATCHES_URL" -o "$PATCHES_DST" 2>/dev/null; then
+elif repo_fetch "setup/pi/apply-runtime-patches.sh" "$PATCHES_DST" 10 2>/dev/null; then
     chmod +x "$PATCHES_DST"
-    ok "Runtime-patches script downloaded to $PATCHES_DST"
+    ok "Runtime-patches script installed to $PATCHES_DST"
 else
     warn "Could not fetch runtime-patches script — OTA updates won't re-apply BLE patches"
 fi
@@ -709,6 +730,11 @@ fetch_file() {
             warn "Could not install $1 — BLE LE advertising may not work"
             return 1
         fi
+    elif [ -n "$LOCAL_SOURCE_DIR" ] && [ -f "$LOCAL_SOURCE_DIR/setup/pi/$1" ]; then
+        if ! install -D -m "$mode" "$LOCAL_SOURCE_DIR/setup/pi/$1" "$2"; then
+            warn "Could not install $1 — BLE LE advertising may not work"
+            return 1
+        fi
     elif curl -fsSL --max-time 15 "$BLE_ADV_BASE_URL/$1" -o "$2" 2>/dev/null; then
         if ! chmod "$mode" "$2" 2>/dev/null; then
             warn "Could not set permissions on $1 — BLE LE advertising may not work"
@@ -750,8 +776,7 @@ if [ ! -f /root/sentryusb.conf ]; then
     # returned the Go-era sample OR fell back to the tiny offline stub
     # below — both of which left the "raw config editor" in the web UI
     # showing only a handful of keys instead of the full documented set.
-    SAMPLE_URL="https://raw.githubusercontent.com/${REPO}/${SOURCE_REF}/pi-gen-sources/00-sentryusb-tweaks/files/sentryusb.conf.sample"
-    if curl -fsSL --max-time 15 "$SAMPLE_URL" -o /root/sentryusb.conf; then
+    if repo_fetch "pi-gen-sources/00-sentryusb-tweaks/files/sentryusb.conf.sample" /root/sentryusb.conf 15; then
         ok "Sample config downloaded to /root/sentryusb.conf"
     else
         # Fallback minimal template if offline/download fails.
@@ -829,8 +854,7 @@ fi
 # Advertise IPv4 only: a AAAA answer for .local sends Windows/Chrome to the
 # Pi's rotating SLAAC address (slow, stale) and triggers Chrome Private
 # Network Access "CORS" blocks on the plain-http UI. Device IPv6 untouched.
-AVAHI_V4_URL="https://raw.githubusercontent.com/${REPO}/${SOURCE_REF}/setup/pi/avahi-ipv4-only.sh"
-if curl -fsSL --max-time 15 "$AVAHI_V4_URL" -o /tmp/avahi-ipv4-only.sh 2>/dev/null; then
+if repo_fetch "setup/pi/avahi-ipv4-only.sh" /tmp/avahi-ipv4-only.sh 15 2>/dev/null; then
     bash /tmp/avahi-ipv4-only.sh >/dev/null 2>&1 || warn "could not apply IPv4-only mDNS config"
     rm -f /tmp/avahi-ipv4-only.sh
 else

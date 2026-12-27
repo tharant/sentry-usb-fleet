@@ -23,6 +23,12 @@
 #
 # Usage (Linux, as root, on an arm64 host or one with qemu-aarch64 binfmt):
 #   image/build-image.sh --tag <tag> [--out DIR] [--installer FILE]
+#   image/build-image.sh --tag local --binary target/aarch64-unknown-linux-gnu/release/sentryusb
+#
+# With --binary, the image is built from a local binary (and its sibling
+# sentryusb-tesla-telemetry / sentryusb-ble-action binaries when present)
+# plus the local source tree, instead of downloading a GitHub release. This
+# works for private forks with no public release assets.
 
 set -Eeuo pipefail
 
@@ -31,6 +37,9 @@ REPO="${REPO:-Sentry-Six/Sentry-USB-Rusty}"
 TAG=""
 OUT_DIR="$PWD/deploy"
 INSTALLER="$SCRIPT_DIR/../install-pi.sh"
+LOCAL_BINARY=""
+SOURCE_DIR="$SCRIPT_DIR/.."
+IMAGE_URL=""
 OS_LIST="https://downloads.raspberrypi.com/os_list_imagingutility_v4.json"
 GROW_MB=2048        # room to upgrade and install before shrinking back
 HEADROOM_MB=300     # free space left in root for the first boot
@@ -51,14 +60,24 @@ fail()  { echo "[image] ERROR: $*" >&2; exit 1; }
 
 while [ $# -gt 0 ]; do
     case "$1" in
-        --tag)       TAG="$2"; shift 2 ;;
-        --out)       OUT_DIR="$2"; shift 2 ;;
-        --installer) INSTALLER="$2"; shift 2 ;;
-        --os-list)   OS_LIST="$2"; shift 2 ;;
+        --tag)        TAG="$2"; shift 2 ;;
+        --out)        OUT_DIR="$2"; shift 2 ;;
+        --installer)  INSTALLER="$2"; shift 2 ;;
+        --os-list)    OS_LIST="$2"; shift 2 ;;
+        --binary)     LOCAL_BINARY="$2"; shift 2 ;;
+        --source-dir) SOURCE_DIR="$2"; shift 2 ;;
+        --image-url)  IMAGE_URL="$2"; shift 2 ;;
         *)           fail "unknown argument: $1" ;;
     esac
 done
 
+if [ -n "$LOCAL_BINARY" ]; then
+    [ -f "$LOCAL_BINARY" ] || fail "local binary not found: $LOCAL_BINARY"
+    [ -x "$LOCAL_BINARY" ] || fail "local binary is not executable: $LOCAL_BINARY"
+    LOCAL_BINARY="$(cd "$(dirname "$LOCAL_BINARY")" && pwd)/$(basename "$LOCAL_BINARY")"
+    SOURCE_DIR="$(cd "$SOURCE_DIR" && pwd)"
+    [ -n "$TAG" ] || TAG="local-$(date -u +%Y%m%d%H%M)"
+fi
 [ -n "$TAG" ] || fail "--tag is required (the Sentry USB release to install)"
 [ "$(id -u)" = 0 ] || fail "run as root"
 [ -f "$INSTALLER" ] || fail "installer not found: $INSTALLER"
@@ -174,7 +193,26 @@ in_chroot apt-get -y install $PACKAGES
 
 info "Installing Sentry USB $TAG..."
 install -m 755 "$INSTALLER" "$ROOT/tmp/install-pi.sh"
-in_chroot SENTRYUSB_IMAGE_BUILD=1 SENTRYUSB_RELEASE_TAG="$TAG" REPO="$REPO" bash /tmp/install-pi.sh
+if [ -n "$LOCAL_BINARY" ]; then
+    info "Using local binary $LOCAL_BINARY and source tree $SOURCE_DIR"
+    mkdir -p "$ROOT/tmp/local-bin" "$ROOT/tmp/sentryusb-src"
+    install -m 755 "$LOCAL_BINARY" "$ROOT/tmp/local-bin/sentryusb"
+    for extra in sentryusb-tesla-telemetry sentryusb-ble-action; do
+        if [ -f "$(dirname "$LOCAL_BINARY")/$extra" ]; then
+            install -m 755 "$(dirname "$LOCAL_BINARY")/$extra" "$ROOT/tmp/local-bin/$extra"
+        fi
+    done
+    for d in setup run server pi-gen-sources; do
+        if [ -d "$SOURCE_DIR/$d" ]; then
+            mkdir -p "$ROOT/tmp/sentryusb-src/$d"
+            tar -C "$SOURCE_DIR/$d" -cf - . | tar -C "$ROOT/tmp/sentryusb-src/$d" -xf -
+        fi
+    done
+    in_chroot SENTRYUSB_IMAGE_BUILD=1 SENTRYUSB_LOCAL_SOURCE_DIR=/tmp/sentryusb-src REPO="$REPO" \
+        bash /tmp/install-pi.sh /tmp/local-bin/sentryusb
+else
+    in_chroot SENTRYUSB_IMAGE_BUILD=1 SENTRYUSB_RELEASE_TAG="$TAG" REPO="$REPO" bash /tmp/install-pi.sh
+fi
 
 cat > "$ROOT/etc/sentryusb-image" <<EOF
 SENTRYUSB_IMAGE_VERSION=$TAG
@@ -241,10 +279,11 @@ info "Compressing ($((EXTRACT_SIZE / 1024 / 1024)) MB)..."
 xz -T0 -6 -c "$IMG" > "$OUT_DIR/$IMAGE_NAME.xz"
 (cd "$OUT_DIR" && sha256sum "$IMAGE_NAME.xz" > "$IMAGE_NAME.xz.sha256")
 
+MANIFEST_URL="${IMAGE_URL:-https://github.com/$REPO/releases/download/$TAG/$IMAGE_NAME.xz}"
 python3 -I "$SCRIPT_DIR/imager.py" manifest \
     --base "$WORK/base.json" \
     --image "$OUT_DIR/$IMAGE_NAME.xz" \
-    --url "https://github.com/$REPO/releases/download/$TAG/$IMAGE_NAME.xz" \
+    --url "$MANIFEST_URL" \
     --extract-size "$EXTRACT_SIZE" \
     --extract-sha256 "$EXTRACT_SHA" \
     --version "$TAG" \
