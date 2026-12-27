@@ -24,3 +24,5 @@ docs/superpowers
 *.pfx
 *.key
 .secrets/
+
+/deploy/
